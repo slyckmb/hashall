@@ -1,7 +1,7 @@
 # Script: tests/test_rt_qb_mirror_reconcile.py
-# Version: 0.8.81
-# Last-updated: 2026-09-26T18:12:00-04:00
-# v0.8.81: cover fail-closed pre-mutation qB lookup and Phase 4 outcome guidance.
+# Version: 0.8.83
+# Last-updated: 2026-12-12T20:40:00-05:00
+# v0.8.83: cover fail-closed pre-mutation qB lookup and Phase 4 outcome guidance.
 #
 # Coverage for the Phase 3 periodic add-only RT->qB reconciler (PR #10, Issue #6),
 # specifically the 8 required amendments from PR #8's manager critical review.

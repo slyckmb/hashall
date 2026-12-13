@@ -1,8 +1,8 @@
 
 # gptrail: pyco-hashall-003-26Jun25-smart-verify-2cfc4c
 # Script: src/hashall/__init__.py
-# Version: 0.8.81
-# Last-updated: 2026-09-26T18:12:00-04:00
+# Version: 0.8.83
+# Last-updated: 2026-12-12T20:40:00-05:00
 # v0.8.78: feat: Phase 3 single periodic add-only RT->qB reconciler (PR #10, Issue #6).
 # v0.8.79: fix: reconciler safety brake stays active through verification polling,
 #   and live RT fault confirmation no longer normalizes unrecognized XML-RPC
@@ -11,5 +11,10 @@
 #   qB mirror as already_present_unhealthy (fail/alert, never auto-recheck) instead
 #   of silently reporting it as a healthy already_present success (PR #10 review
 #   finding, issuecomment-5849848962).
-# v0.8.81: harden live qB pre-mutation authority and clarify reconciler/drift UX (PR #11).
-__version__ = "0.8.81"
+# v0.8.81: fix: catalog liveness/identity (Issue #12). Interrupted/partial scans never
+#   tombstone unvisited rows; a reused kernel device_id no longer rebinds another
+#   filesystem's catalog; tombstoned-but-present files reactivate with reused hashes;
+#   new `doctor repair-liveness`, `sha256-files`, `sha256-lookup`.
+# v0.8.82: fix: verify filesystem identity before catalog lookups that act on files (PR #15).
+# v0.8.83: harden live qB pre-mutation authority and clarify reconciler/drift UX (PR #11).
+__version__ = "0.8.83"
