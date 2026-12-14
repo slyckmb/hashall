@@ -661,13 +661,29 @@ def _verified_orphan_file_count(
 
     Resolved by the payload's durable fs_uuid when recorded, else its stored
     devices-row id; never by a live st_dev. Raises FilesystemIdentityError
-    when identity cannot be verified or the root lies outside that
+    when identity cannot be verified, the root (or its nearest existing
+    ancestor) is live on another filesystem, or the root lies outside that
     filesystem's mounts, so the caller keeps the payload (issue #16).
     """
     if fs_uuid:
         verified = resolve_verified_files_table(conn.cursor(), fs_uuid=fs_uuid)
     else:
         verified = resolve_verified_files_table(conn.cursor(), device_id=int(device_id))
+    # The registry row only proves which table to read. The root itself may
+    # sit on a nested mount of another filesystem, which a lexical prefix
+    # check cannot see, so verify the live filesystem of the root (or, when
+    # it is gone, of its nearest existing ancestor) before counting.
+    from hashall import fs_utils
+
+    probe = Path(root_path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    live_uuid = fs_utils.get_filesystem_uuid(str(probe))
+    if live_uuid != verified.fs_uuid:
+        raise FilesystemIdentityError(
+            f"{root_path} is on live filesystem {live_uuid} (checked at {probe}), "
+            f"not the payload's {verified.fs_uuid}."
+        )
     mount_point = Path(verified.mount_point) if verified.mount_point else None
     preferred_mount = Path(verified.base) if verified.base else None
     count = _count_active_files_in_table(

@@ -10104,13 +10104,17 @@ def _legacy_files_table_refusal(
     fs_uuid: str,
     mount_point,
     preferred_mount,
-    sample_size: int = 20,
+    batch_size: int = 1000,
 ):
     """Return why ``legacy_table`` is not proven to hold ``fs_uuid``'s catalog, or None.
 
     An empty table holds nothing to misattribute. Otherwise the registered
-    mount must be that live filesystem, and a strict majority of sampled
-    active rows must exist there with the recorded inode and size.
+    mount must be that live filesystem, and EVERY active row must exist
+    there with the recorded inode and size. The caller renames the whole
+    table, so a sample or a majority is not proof: one foreign or missing
+    active row refuses the migration (rescan first, then retry). Non-active
+    (tombstoned) rows cannot be checked against the live tree; they carry
+    no live claim and move with the table.
     """
     import os
 
@@ -10128,26 +10132,33 @@ def _legacy_files_table_refusal(
         return f"registered mount {base} is live filesystem {live_uuid}"
     columns = {r[1] for r in cursor.execute(f"PRAGMA table_info({ident})").fetchall()}
     where = "WHERE status = 'active'" if "status" in columns else ""
-    sample = cursor.execute(
-        f"SELECT path, inode, size FROM {ident} {where} ORDER BY rowid LIMIT ?",
-        (int(sample_size),),
-    ).fetchall()
-    if not sample:
+    rows = cursor.execute(f"SELECT path, inode, size FROM {ident} {where} ORDER BY rowid")
+    checked = 0
+    mismatched = 0
+    first_bad = None
+    while True:
+        batch = rows.fetchmany(int(batch_size))
+        if not batch:
+            break
+        for rel, inode, size in batch:
+            checked += 1
+            path = str(rel or "")
+            full = path if os.path.isabs(path) else os.path.join(base, path)
+            try:
+                st = os.lstat(full)
+                ok = int(st.st_ino) == int(inode or -1) and int(st.st_size) == int(size or -1)
+            except OSError:
+                ok = False
+            if not ok:
+                mismatched += 1
+                if first_bad is None:
+                    first_bad = path
+    if not checked:
         return f"{total} rows but none active to check against {base}"
-    matched = 0
-    for rel, inode, size in sample:
-        path = str(rel or "")
-        full = path if os.path.isabs(path) else os.path.join(base, path)
-        try:
-            st = os.lstat(full)
-        except OSError:
-            continue
-        if int(st.st_ino) == int(inode or -1) and int(st.st_size) == int(size or -1):
-            matched += 1
-    if matched * 2 <= len(sample):
+    if mismatched:
         return (
-            f"only {matched}/{len(sample)} sampled rows exist on {base} with the "
-            "recorded inode and size"
+            f"{mismatched}/{checked} active rows do not exist on {base} with the "
+            f"recorded inode and size (first: {first_bad})"
         )
     return None
 

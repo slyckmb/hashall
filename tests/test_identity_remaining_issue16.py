@@ -622,3 +622,85 @@ def test_get_files_table_name_refuses_stale_view_onto_bound_table(catalog):
     conn.commit()
     assert get_files_table_name(cur, device_id=78) is None
     conn.close()
+
+
+# ---------------------------- PR #21 review findings (f28bed3): fail closed
+
+
+def test_migrate_refuses_when_any_active_row_is_unproven_despite_a_majority(catalog):
+    # 11 rows really are on fs_c, 9 later rows are not: renaming the whole
+    # table would move those 9 foreign rows into zfs-333's catalog.
+    rows = []
+    for i in range(11):
+        f = catalog["fs_c"] / f"own{i}.bin"
+        f.write_bytes(b"c" * (i + 1))
+        st = f.stat()
+        rows.append((f"own{i}.bin", st.st_ino, st.st_size))
+    for i in range(9):
+        rows.append((f"foreign{i}.bin", 900000 + i, 5))
+    _add_legacy_device(catalog, rows)
+
+    applied = _migrate(catalog, "--apply", "--device", FS_C,
+                       "--snapshot-db", str(catalog["tmp"] / "snap.db"))
+    assert applied.exit_code == 0, applied.output
+    assert "planned=refused_unverified_legacy_table" in applied.output
+    assert "planned=rename_legacy_table" not in applied.output
+    conn = connect_db(catalog["db"])
+    types = dict(conn.execute("SELECT name, type FROM sqlite_master WHERE name IN ('files_52', ?)",
+                              (files_table_name_for_fs_uuid(FS_C),)).fetchall())
+    conn.close()
+    assert types == {"files_52": "table"}
+
+
+@pytest.mark.parametrize("make_root", [True, False])
+def test_orphan_gc_keeps_payload_on_nested_foreign_filesystem(catalog, make_root):
+    from hashall.payload import prune_orphan_payloads
+
+    # fs_a/nested is live FS_B. The payload's stored identity says FS_A and
+    # the root is lexically under fs_a's mount, but its files are not in
+    # fs_a's table, so it must not be pruned as an orphan.
+    root = catalog["nested"] / "payload"
+    if make_root:
+        root.mkdir()
+        (root / "a.bin").write_bytes(b"a" * 8)
+    _insert_aged_payload(catalog["db"], 7, str(root), device_id=catalog["live_dev"], fs_uuid=FS_A)
+
+    conn = connect_db(catalog["db"])
+    stats = prune_orphan_payloads(conn, max_prune_fraction=1.0)
+    remaining = [r[0] for r in conn.execute("SELECT payload_id FROM payloads")]
+    conn.close()
+    assert stats["pruned"] == 0
+    assert remaining == [7]
+    assert stats["kept_identity_unverified"] == 1
+
+
+def test_source_inode_manifest_blocks_when_a_source_shares_st_dev_but_not_identity(catalog):
+    from hashall.incomplete_rehome import build_source_inode_manifest
+
+    # Both sources share one kernel st_dev, but nested is unregistered FS_B.
+    # Grouping by st_dev would verify only the first path and skip FS_B.
+    src_a = catalog["fs_a"] / "src"
+    src_a.mkdir()
+    fa = src_a / "a.bin"
+    fa.write_bytes(b"a" * 16)
+    src_b = catalog["nested"] / "src"
+    src_b.mkdir()
+    fb = src_b / "b.bin"
+    fb.write_bytes(b"b" * 16)
+    assert fa.stat().st_dev == fb.stat().st_dev
+    conn = connect_db(catalog["db"])
+    conn.execute(
+        f'INSERT INTO "{catalog["table_a"]}" (path, size, mtime, inode, status) '
+        "VALUES ('x/_qb-finish/a.bin', 16, 0, ?, 'active')",
+        (fa.stat().st_ino,),
+    )
+    conn.commit()
+    conn.close()
+
+    for roots in ([src_a, src_b], [src_b, src_a]):
+        manifest = build_source_inode_manifest(
+            source_roots=roots, catalog_path=catalog["db"], library_roots=[]
+        )
+        assert manifest["catalog_identity_blockers"]
+        assert manifest["cleanup_candidates_after_verify"] == []
+        assert manifest["delete_paths_after_verify"] == []

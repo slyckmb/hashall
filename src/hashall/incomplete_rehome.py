@@ -350,23 +350,30 @@ def _verified_rows_for_source_inodes(
 
     An inode number is only unique within one filesystem, so matching it
     across every files_* table pulls in unrelated files from other datasets
-    (issue #16). Source files are grouped by st_dev, which is unique among
-    filesystems mounted at the same moment, and each group is resolved from
-    its live path. A group whose identity cannot be verified contributes no
-    rows and a blocker.
+    (issue #16). Kernel st_dev is reused across ZFS datasets, so it is not a
+    grouping key: every source file's live filesystem identity is looked up
+    (cached per mount for this call), files are grouped by that fs_uuid, and
+    each group is resolved from its live path. A group whose identity cannot
+    be verified contributes no rows and a blocker; the caller then offers
+    nothing for cleanup.
     """
+    from hashall import fs_utils
     from hashall.device import FilesystemIdentityError, resolve_verified_files_table
 
-    groups: dict[int, list[SourceFile]] = {}
-    for item in source_files:
-        groups.setdefault(int(item.dev), []).append(item)
+    groups: dict[str, list[SourceFile]] = {}
+    with fs_utils.filesystem_uuid_cache():
+        for item in source_files:
+            live_uuid = fs_utils.get_filesystem_uuid(str(item.path))
+            groups.setdefault(str(live_uuid), []).append(item)
     rows: list[dict[str, Any]] = []
     tables: set[str] = set()
     blockers: list[str] = []
-    for _dev, files in sorted(groups.items()):
+    for live_uuid, files in sorted(groups.items()):
         representative = files[0].path
         try:
-            verified = resolve_verified_files_table(conn.cursor(), live_path=representative)
+            verified = resolve_verified_files_table(
+                conn.cursor(), live_path=representative, fs_uuid=live_uuid
+            )
         except FilesystemIdentityError as exc:
             blockers.append(f"{representative}: {exc}")
             continue
