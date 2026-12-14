@@ -13,6 +13,8 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 from click.testing import CliRunner
 
 from hashall.bencode import bencode_dump
@@ -110,6 +112,9 @@ class _FakeQbit:
         self._poll_count = 0
 
     def get_torrent_info(self, torrent_hash: str):
+        # Mirrors QBittorrentClient: a live hit clears last_error, a verified
+        # live miss sets the positive ``not_found:<hash>`` marker (#17 A1).
+        self.last_error = None
         if torrent_hash in self.present:
             return self.present[torrent_hash]
         if any(event["hash"] == torrent_hash for event in self.added):
@@ -124,6 +129,7 @@ class _FakeQbit:
                 progress=self.post_add_progress,
                 amount_left=self.post_add_amount_left,
             )
+        self.last_error = f"not_found:{torrent_hash.lower()}"
         return None
 
     def add_torrent_file(self, torrent_file, *, save_path, category, tags, stopped, skip_checking) -> bool:
@@ -592,6 +598,7 @@ def test_reconcile_phase4_summary_classes_distinguish_operator_actions() -> None
         "healthy": 3,
         "actionable": 3,
         "manual_review": 2,
+        "safety_brake": 0,
         "no_action": 4,
         "deferred": 2,
     }
@@ -831,3 +838,109 @@ def test_reconcile_default_lock_path_is_dedicated_to_reconcile() -> None:
     # Guards against accidentally sharing a lock path with sync/process-queue, which
     # would change their concurrency semantics as a side effect of this PR.
     assert "reconcile" in str(DEFAULT_RT_QB_RECONCILE_LOCK)
+
+
+# --- Issue #17: reconciler hardening (PR #11 review advisories A1-A5, A7) ---
+
+def test_reconcile_adds_only_on_positive_not_found_marker(tmp_path, monkeypatch) -> None:
+    # A1: None with no not_found: marker is not proof of absence.
+    rows = _build_reconcile_candidate_rows(tmp_path)
+    monkeypatch.setattr("hashall.rtorrent.rt_live_confirm_mirror_candidate", _confirm_ok)
+
+    class _SilentMissQbit(_FakeQbit):
+        def get_torrent_info(self, torrent_hash: str):
+            self.last_error = None
+            return None
+
+    fake = _SilentMissQbit()
+    result = _apply_reconcile_rows(
+        rows, do_apply=True, journal=tmp_path / "journal.jsonl", verify_timeout=1.0, qbit=fake,
+    )
+    assert not fake.added
+    assert result["outcome_counts"] == {"qb_live_lookup_failed": 1}
+    assert "absence_unproven" in result["events"][0]["error"]
+
+
+def test_reconcile_positive_not_found_marker_still_adds(tmp_path, monkeypatch) -> None:
+    rows = _build_reconcile_candidate_rows(tmp_path)
+    monkeypatch.setattr("hashall.rtorrent.rt_live_confirm_mirror_candidate", _confirm_ok)
+    fake = _FakeQbit(post_add_state="stoppedUP")
+    result = _apply_reconcile_rows(
+        rows, do_apply=True, journal=tmp_path / "journal.jsonl", verify_timeout=1.0, qbit=fake,
+    )
+    assert len(fake.added) == 1
+    assert result["outcome_counts"] == {"ok": 1}
+
+
+@pytest.mark.parametrize("cached_state", ["downloading", "stalledDL", "forcedDL", "metaDL"])
+def test_reconcile_cached_active_download_state_never_brakes_or_pauses(tmp_path, monkeypatch, cached_state) -> None:
+    # A2: a cache-fallback answer must never drive the safety brake or a pause.
+    rows = _build_reconcile_candidate_rows(tmp_path)
+    monkeypatch.setattr("hashall.rtorrent.rt_live_confirm_mirror_candidate", _confirm_ok)
+
+    class _CachedDownloadingQbit(_FakeQbit):
+        def get_torrent_info(self, torrent_hash: str):
+            self.last_error = "cache_fallback:live qB timeout"
+            return _Info(state=cached_state, progress=0.4, amount_left=100)
+
+    fake = _CachedDownloadingQbit()
+    result = _apply_reconcile_rows(
+        rows, do_apply=True, journal=tmp_path / "journal.jsonl", verify_timeout=1.0, qbit=fake,
+    )
+    assert fake.paused == []
+    assert not fake.added
+    assert result["brake_tripped"] is False
+    assert result["outcome_counts"] == {"qb_live_lookup_failed": 1}
+
+
+def test_reconcile_raising_lookup_is_recorded_not_raised(tmp_path, monkeypatch) -> None:
+    # A7: auth failure with no cache used to raise out of the run with no journal.
+    import json
+
+    rows = _build_reconcile_candidate_rows(tmp_path)
+    monkeypatch.setattr("hashall.rtorrent.rt_live_confirm_mirror_candidate", _confirm_ok)
+
+    class _AuthFailQbit(_FakeQbit):
+        def get_torrent_info(self, torrent_hash: str):
+            raise RuntimeError("qB authentication failed")
+
+    fake = _AuthFailQbit()
+    journal = tmp_path / "journal.jsonl"
+    result = _apply_reconcile_rows(rows, do_apply=True, journal=journal, verify_timeout=1.0, qbit=fake)
+    assert not fake.added
+    assert fake.paused == []
+    assert result["outcome_counts"] == {"qb_live_lookup_failed": 1}
+    assert len(result["failed"]) == 1
+    assert "qB authentication failed" in result["events"][0]["error"]
+    lines = [json.loads(line) for line in journal.read_text().splitlines() if line.strip()]
+    assert [line["status"] for line in lines] == ["qb_live_lookup_failed"]
+    classes = _reconcile_summary_classes(result["outcome_counts"])
+    assert classes["manual_review"] == 1
+
+
+def test_reconcile_summary_counts_safety_brake_in_its_own_class() -> None:
+    # A3: per-event guidance and the summary agree on the safety_brake class.
+    from hashall.cli import _RT_QB_RECONCILE_STATUS_GUIDANCE
+
+    classes = _reconcile_summary_classes({"safety_brake": 1, "add_failed": 2})
+    assert classes["safety_brake"] == 1
+    assert classes["manual_review"] == 2
+    assert _RT_QB_RECONCILE_STATUS_GUIDANCE["safety_brake"].startswith("safety_brake:")
+
+
+def test_drift_guidance_does_not_label_policy_ignores_manual_review() -> None:
+    # A4
+    assert _client_drift_operator_guidance("rt_only", "ignore_intentional_rt_only").startswith("no_action:")
+    assert _client_drift_operator_guidance("qb_only", "ignore_intentional_qb_only").startswith("no_action:")
+    re_mirror = _client_drift_operator_guidance("rt_only", "re_mirror_rt_to_qb")
+    assert "previously mirrored" in re_mirror
+    assert "follow the classified action" not in re_mirror
+
+
+def test_would_add_guidance_says_qb_absence_is_cached() -> None:
+    # A5: dry-run never queries qB live.
+    from hashall.cli import _RT_QB_RECONCILE_STATUS_GUIDANCE
+
+    text = _RT_QB_RECONCILE_STATUS_GUIDANCE["would_add"]
+    assert "cached discovery" in text
+    assert "qB is missing" not in text
