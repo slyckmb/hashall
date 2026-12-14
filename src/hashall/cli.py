@@ -3935,7 +3935,7 @@ def _print_rt_qb_candidate(row: dict, *, index: int | None = None) -> None:
 _RT_QB_RECONCILE_STATUS_GUIDANCE = {
     "ok": "healthy: mirror added and live-verified complete without active downloading",
     "already_present": "healthy: qB mirror already present, stopped, and complete; no action needed",
-    "would_add": "actionable: RT is complete and qB is missing; dry-run only, no mutation performed",
+    "would_add": "actionable: RT live-confirmed complete; qB absence is from cached discovery (dry-run does not query qB live); no mutation performed",
     "skipped_stale": "no_action: live RT state no longer matches the cached candidate",
     "qb_live_lookup_failed": "manual_review: live qB state could not be proven; no mutation attempted",
     "already_present_unhealthy": "manual_review: qB mirror is present but unhealthy/unverified; no recheck or repair attempted",
@@ -3954,8 +3954,17 @@ def _client_drift_operator_guidance(side: str, action: str = "") -> str:
     if side == "rt_only":
         if action == "mirror_rt_to_qb":
             return "actionable: RT-only mirror candidate; add only after live RT confirmation (reconciler is dry-run by default)"
+        if action == "ignore_intentional_rt_only":
+            return "no_action: RT-only by explicit ignore policy; nothing to do"
+        if action == "re_mirror_rt_to_qb":
+            return (
+                "manual_review: qB lost a previously mirrored item (RT carries the qB-mirror tag); "
+                "no automatic re-mirror path exists -- the reconciler adds only first-time mirror_rt_to_qb rows"
+            )
         return "manual_review: RT-only row; follow the classified action and blockers"
     if side == "qb_only":
+        if action == "ignore_intentional_qb_only":
+            return "no_action: qB-only by explicit ignore policy; nothing to do"
         return "manual_review: qB-only row; periodic RT->qB reconciler never deletes qB-only torrents"
     if side == "path_drift":
         return "manual_review: path drift; apply only the explicit classified action after reviewing blockers"
@@ -4395,11 +4404,14 @@ def _reconcile_summary_classes(outcome_counts: dict[str, int], *, deferred_count
     return {
         "healthy": int(outcome_counts.get("ok", 0)) + int(outcome_counts.get("already_present", 0)),
         "actionable": int(outcome_counts.get("would_add", 0)),
+        # Issue #17 A3: safety_brake is its own class here, matching its
+        # per-event guidance class; it is not double-counted as manual_review.
         "manual_review": sum(
             int(count)
             for status, count in outcome_counts.items()
-            if status in _RT_QB_RECONCILE_FAILING_STATUSES
+            if status in _RT_QB_RECONCILE_FAILING_STATUSES and status != "safety_brake"
         ),
+        "safety_brake": int(outcome_counts.get("safety_brake", 0)),
         "no_action": int(outcome_counts.get("skipped_stale", 0)),
         "deferred": int(deferred_count),
     }
@@ -4519,7 +4531,15 @@ def _process_reconcile_candidate(
         return event
 
     assert qbit is not None
-    existing = qbit.get_torrent_info(torrent_hash)
+    try:
+        existing = qbit.get_torrent_info(torrent_hash)
+    except Exception as exc:  # e.g. qB auth failure with no cache to fall back on
+        # Issue #17 A7: a raising live lookup is the same fail-closed outcome
+        # as any other unproven lookup -- recorded as an event (journal and
+        # summary), not an exception escaping the run. No mutation happened.
+        event["status"] = "qb_live_lookup_failed"
+        event["error"] = f"pre_mutation_qb_lookup_failed:{type(exc).__name__}:{exc}"
+        return event
     lookup_error = str(getattr(qbit, "last_error", "") or "")
     if lookup_error and not lookup_error.startswith("not_found:"):
         # v0.8.83 / Phase 4: absence is actionable only when qB itself
@@ -4529,6 +4549,13 @@ def _process_reconcile_candidate(
         # any qB mutation.
         event["status"] = "qb_live_lookup_failed"
         event["error"] = f"pre_mutation_qb_lookup_failed:{lookup_error}"
+        return event
+    if existing is None and not lookup_error.startswith("not_found:"):
+        # Issue #17 A1: add only on positive absence. The live client marks a
+        # verified miss with ``not_found:<hash>``; a None with no marker is not
+        # proof that qB lacks the torrent, so fail closed before any add.
+        event["status"] = "qb_live_lookup_failed"
+        event["error"] = "pre_mutation_qb_absence_unproven:no_not_found_marker"
         return event
     if existing is not None:
         existing_state = str(getattr(existing, "state", "") or "")
@@ -6825,6 +6852,7 @@ def rt_qb_mirror_reconcile_cmd(
             ("healthy", summary_classes["healthy"], "green" if summary_classes["healthy"] else None),
             ("actionable", summary_classes["actionable"], "yellow" if summary_classes["actionable"] else None),
             ("manual_review", summary_classes["manual_review"], "red" if summary_classes["manual_review"] else "green"),
+            ("safety_brake", summary_classes["safety_brake"], "red" if summary_classes["safety_brake"] else None),
             ("no_action", summary_classes["no_action"], None),
             ("deferred", summary_classes["deferred"], "yellow" if summary_classes["deferred"] else None),
         ]
