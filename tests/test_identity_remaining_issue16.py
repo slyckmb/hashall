@@ -23,6 +23,7 @@ from click.testing import CliRunner
 
 from hashall.device import files_table_name_for_fs_uuid, get_files_table_name
 from hashall.model import connect_db
+from hashall.fs_utils import get_filesystem_uuid as _REAL_GET_FS_UUID
 
 FS_A = "zfs-111"  # registered, mounted at <tmp>/fs_a (holds the live st_dev)
 FS_B = "zfs-222"  # live at <tmp>/fs_b and <tmp>/fs_a/nested, never registered
@@ -590,14 +591,89 @@ def test_filesystem_uuid_cache_skips_dev_fallback(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
-def test_filesystem_uuid_cache_key_includes_mount_root(tmp_path):
+def test_filesystem_uuid_cache_key_is_the_real_mount(tmp_path):
     from hashall import fs_utils
 
     key = fs_utils._live_mount_key(str(tmp_path))
     assert key is not None
-    dev, root = key
+    mount_id, mount_point, dev = key
     assert dev == os.stat(tmp_path).st_dev
-    assert str(tmp_path).startswith(root) or root == "/"
+    assert mount_point == "/" or str(tmp_path).startswith(mount_point)
+
+
+def _fake_mounts(monkeypatch, fs_utils, entries):
+    monkeypatch.setattr(fs_utils, "_read_mount_table", lambda: list(entries), raising=False)
+
+
+def test_filesystem_uuid_cache_separates_mounts_that_share_st_dev(tmp_path, monkeypatch):
+    # Two datasets mounted at a/ and a/nested/ report one st_dev (#12), so
+    # an st_dev walk sees one mount. The cache must not hand a's UUID to nested.
+    from hashall import fs_utils
+
+    a = tmp_path / "a"
+    nested = a / "nested"
+    nested.mkdir(parents=True)
+    assert os.stat(a).st_dev == os.stat(nested).st_dev
+    _fake_mounts(monkeypatch, fs_utils, [("1", "/"), ("50", str(a)), ("51", str(nested))])
+    real = {str(a): "zfs-aaa", str(nested): "zfs-bbb"}
+    monkeypatch.setattr(
+        fs_utils, "_get_filesystem_uuid",
+        lambda p: real[str(nested)] if str(p).startswith(str(nested)) else real[str(a)],
+    )
+    with fs_utils.filesystem_uuid_cache():
+        assert fs_utils.get_filesystem_uuid(str(a)) == "zfs-aaa"
+        assert fs_utils.get_filesystem_uuid(str(nested)) == "zfs-bbb"
+        assert fs_utils.get_filesystem_uuid(str(a)) == "zfs-aaa"
+
+
+def test_filesystem_uuid_cache_does_not_cache_unidentified_mounts(tmp_path, monkeypatch):
+    from hashall import fs_utils
+
+    calls = []
+    _fake_mounts(monkeypatch, fs_utils, [])  # mountinfo unreadable
+    monkeypatch.setattr(fs_utils, "_get_filesystem_uuid", lambda p: calls.append(p) or "zfs-x")
+    with fs_utils.filesystem_uuid_cache():
+        fs_utils.get_filesystem_uuid(str(tmp_path))
+        fs_utils.get_filesystem_uuid(str(tmp_path))
+    assert len(calls) == 2
+
+
+def test_source_inode_manifest_with_real_cache_blocks_unregistered_same_st_dev_mount(catalog, monkeypatch):
+    # Same scenario as the st_dev grouping test, but through the real A5
+    # cache: only the low-level lookup and the mount table are faked.
+    from hashall import fs_utils
+    from hashall.incomplete_rehome import build_source_inode_manifest
+
+    fake = fs_utils.get_filesystem_uuid  # the fixture's per-subtree fake
+    monkeypatch.setattr(fs_utils, "get_filesystem_uuid", _REAL_GET_FS_UUID)
+    monkeypatch.setattr(fs_utils, "_get_filesystem_uuid", fake)
+    _fake_mounts(monkeypatch, fs_utils, [
+        ("1", "/"), ("50", str(catalog["fs_a"])), ("51", str(catalog["nested"])),
+        ("52", str(catalog["fs_b"])), ("53", str(catalog["fs_c"])),
+    ])
+    src_a = catalog["fs_a"] / "src"
+    src_a.mkdir()
+    fa = src_a / "a.bin"
+    fa.write_bytes(b"a" * 16)
+    src_b = catalog["nested"] / "src"
+    src_b.mkdir()
+    (src_b / "b.bin").write_bytes(b"b" * 16)
+    conn = connect_db(catalog["db"])
+    conn.execute(
+        f'INSERT INTO "{catalog["table_a"]}" (path, size, mtime, inode, status) '
+        "VALUES ('x/_qb-finish/a.bin', 16, 0, ?, 'active')",
+        (fa.stat().st_ino,),
+    )
+    conn.commit()
+    conn.close()
+
+    for roots in ([src_a, src_b], [src_b, src_a]):
+        manifest = build_source_inode_manifest(
+            source_roots=roots, catalog_path=catalog["db"], library_roots=[]
+        )
+        assert manifest["catalog_identity_blockers"]
+        assert manifest["cleanup_candidates_after_verify"] == []
+        assert manifest["delete_paths_after_verify"] == []
 
 
 # ------------------------------------------------ 9. A6: get_files_table_name
