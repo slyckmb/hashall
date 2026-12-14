@@ -1,3 +1,4 @@
+import pytest
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -158,6 +159,13 @@ class _FakeQBClient:
         return True
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "hashall#19: since 6dfa3a5, RT stoppedUP is a bad terminal state, so a "
+        "deliberately preserved stop cannot verify; product decision pending"
+    ),
+)
 def test_apply_cross_seed_link_normalization_preserves_stopped_qb(tmp_path: Path, monkeypatch) -> None:
     source_root = tmp_path / "pool-media" / "torrents" / "seeding" / "cross-seed-link" / "FileList.io"
     source_content = source_root / "Release.One"

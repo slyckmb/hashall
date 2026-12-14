@@ -79,7 +79,7 @@ class TestDatabase:
 class TestQBittorrentRelocation:
     """Test real qBittorrent relocation logic."""
 
-    def test_pause_resume_relocate_flow(self):
+    def test_pause_resume_relocate_flow(self, tmp_path, monkeypatch):
         """Test that qBittorrent client properly pauses, relocates, and resumes."""
         # Create mock session
         mock_session = Mock()
@@ -115,11 +115,25 @@ class TestQBittorrentRelocation:
         assert client.pause_torrent("abc123") is True
         assert mock_session.post.call_count == 1  # pause only (already authenticated)
 
-        # Test set_location
-        mock_session.post.reset_mock()
+        # Test set_location. Since f5c8248, set_location reads torrent info for a
+        # same-device guard, pauses and waits for a paused state, posts setLocation,
+        # then resumes. Use real same-device paths and a paused info stub.
+        import hashall.qbittorrent as qb_mod
+        old_dir = tmp_path / "old"
+        new_dir = tmp_path / "new"
+        old_dir.mkdir()
+        new_dir.mkdir()
+        monkeypatch.setattr(qb_mod.time, "sleep", lambda *_: None)
+        monkeypatch.setattr(
+            client, "get_torrent_info",
+            lambda _hash: Mock(save_path=str(old_dir), state="pausedUP"),
+        )
+        mock_session.post.reset_mock(side_effect=True)
         mock_session.post.return_value = mock_set_location_response
-        assert client.set_location("abc123", "/new/path") is True
-        assert mock_session.post.call_count == 1
+        assert client.set_location("abc123", str(new_dir)) is True
+        posted = [call.args[0] for call in mock_session.post.call_args_list]
+        assert [url.rsplit("/", 1)[-1] for url in posted][1] == "setLocation"
+        assert mock_session.post.call_count == 3  # pause, setLocation, resume
 
         # Test resume
         mock_session.post.reset_mock()
