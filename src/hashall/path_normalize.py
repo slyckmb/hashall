@@ -46,8 +46,17 @@ def is_qb_bad_terminal_state(state: str | None) -> bool:
     return _normalized_state_text(state) in _BAD_QB_STATES
 
 
-def is_rt_bad_terminal_state(state: str | None) -> bool:
-    return _normalized_state_text(state) in _BAD_RT_STATES
+def is_rt_bad_terminal_state(state: str | None, *, stop_preserved: bool = False) -> bool:
+    """True when an RT state must not count as a verified end state.
+
+    ``stop_preserved`` is set when the plan deliberately keeps rTorrent stopped
+    (``rt_should_restart`` is False). Then the stopped states are the expected
+    outcome rather than a failure (hashall#19); ``error``/``pauseddl`` stay bad.
+    """
+    text = _normalized_state_text(state)
+    if stop_preserved and text in _STOPPED_RT_STATES:
+        return False
+    return text in _BAD_RT_STATES
 
 
 def derive_normalization_outcome(*, qb_state: str | None, rt_state: str | None) -> str:
@@ -69,6 +78,7 @@ def derive_normalization_outcome_with_context(
     rt_path_converged: bool,
     recovery_performed: bool,
     ambiguous: bool,
+    rt_stop_preserved: bool = False,
 ) -> str:
     if recovery_performed:
         return "partial_state"
@@ -80,7 +90,9 @@ def derive_normalization_outcome_with_context(
     rt_checking = is_rt_verifying_state(rt_state)
     if qb_checking or rt_checking:
         return "verifying"
-    if is_qb_bad_terminal_state(qb_state) or is_rt_bad_terminal_state(rt_state):
+    if is_qb_bad_terminal_state(qb_state) or is_rt_bad_terminal_state(
+        rt_state, stop_preserved=rt_stop_preserved
+    ):
         return "ambiguous_needs_review"
     if not _normalized_state_text(qb_state) or not _normalized_state_text(rt_state):
         return "path_converged"
@@ -317,6 +329,7 @@ def _build_normalization_result(
         rt_path_converged=_rt_paths_converged(plan, rt_final),
         recovery_performed=recovery_performed,
         ambiguous=ambiguous,
+        rt_stop_preserved=not plan.rt_should_restart,
     )
     return CrossSeedLinkNormalizationResult(
         plan=plan,
@@ -559,6 +572,7 @@ def _wait_for_rt_target(
     timeout_seconds: float = 10.0,
     interval_seconds: float = 0.5,
     reject_bad_state: bool = False,
+    stop_preserved: bool = False,
 ) -> dict | None:
     deadline = time.monotonic() + max(0.0, float(timeout_seconds))
     expected = _normalize_path_text(expected_directory)
@@ -573,7 +587,9 @@ def _wait_for_rt_target(
                 qb_save_path=expected_save_path,
                 qb_content_path=expected_content_path,
             ):
-                if reject_bad_state and is_rt_bad_terminal_state(row.get("state")):
+                if reject_bad_state and is_rt_bad_terminal_state(
+                    row.get("state"), stop_preserved=stop_preserved
+                ):
                     break
                 return row
             break
@@ -647,6 +663,7 @@ def apply_cross_seed_link_normalization(
             rpc_url=rpc_url,
             timeout_seconds=45.0 if rt_apply_ambiguous else 10.0,
             reject_bad_state=True,
+            stop_preserved=not plan.rt_should_restart,
         )
         if verified_rt is None:
             raise RuntimeError("rt_verify_failed")
@@ -673,6 +690,7 @@ def apply_cross_seed_link_normalization(
             timeout_seconds=0.0,
             interval_seconds=0.0,
             reject_bad_state=True,
+            stop_preserved=not plan.rt_should_restart,
         ) or verified_rt
 
         return _build_normalization_result(

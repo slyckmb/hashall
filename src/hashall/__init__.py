@@ -1,8 +1,8 @@
 
 # gptrail: pyco-hashall-003-26Jun25-smart-verify-2cfc4c
 # Script: src/hashall/__init__.py
-# Version: 0.8.86
-# Last-updated: 2026-12-13T23:30:00-05:00
+# Version: 0.8.87
+# Last-updated: 2026-12-14T14:55:00-05:00
 # v0.8.78: feat: Phase 3 single periodic add-only RT->qB reconciler (PR #10, Issue #6).
 # v0.8.79: fix: reconciler safety brake stays active through verification polling,
 #   and live RT fault confirmation no longer normalizes unrecognized XML-RPC
@@ -25,4 +25,6 @@
 # v0.8.86: fix: reconciler adds only on a positive qB not_found marker; a raising live
 #   lookup becomes a qb_live_lookup_failed event; safety_brake is its own summary class;
 #   clearer would_add / policy-ignore / re-mirror guidance (Issue #17).
-__version__ = "0.8.86"
+# v0.8.87: fix: a deliberately preserved rTorrent stop (rt_should_restart False) may end
+#   stoppedUP/stoppedDL and still verify; error/pausedDL stay bad (Issue #19).
+__version__ = "0.8.87"
