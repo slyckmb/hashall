@@ -363,7 +363,9 @@ def test_blank_rt_metadata_seedpool_path_targets_pool_cross_seed(
     assert plan.target_path == verdict.canonical_path
 
 
-def test_dry_run_fix_both_file_notes_do_not_add_directory_slashes(tmp_path, db_session, policy):
+@patch("hashall.canonicalize._capture_rt_state", return_value={})
+def test_dry_run_fix_both_file_notes_do_not_add_directory_slashes(_mock_rt_state, tmp_path, db_session, policy):
+    # Pre-state capture queries rTorrent; keep it offline (hashall#18).
     src = tmp_path / "stash" / "seedpool (API)" / "Movie.2024.mkv"
     tgt = tmp_path / "pool" / "cross-seed" / "seedpool (API)" / "Movie.2024.mkv"
     src.parent.mkdir(parents=True)
