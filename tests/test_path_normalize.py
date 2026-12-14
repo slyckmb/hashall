@@ -12,6 +12,7 @@ from hashall.path_normalize import (
     derive_normalization_outcome,
     derive_normalization_outcome_with_context,
     is_qb_verifying_state,
+    is_rt_bad_terminal_state,
     is_rt_verifying_state,
     plan_cross_seed_link_normalization,
 )
@@ -159,13 +160,6 @@ class _FakeQBClient:
         return True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "hashall#19: since 6dfa3a5, RT stoppedUP is a bad terminal state, so a "
-        "deliberately preserved stop cannot verify; product decision pending"
-    ),
-)
 def test_apply_cross_seed_link_normalization_preserves_stopped_qb(tmp_path: Path, monkeypatch) -> None:
     source_root = tmp_path / "pool-media" / "torrents" / "seeding" / "cross-seed-link" / "FileList.io"
     source_content = source_root / "Release.One"
@@ -194,6 +188,7 @@ def test_apply_cross_seed_link_normalization_preserves_stopped_qb(tmp_path: Path
     plan = build_cross_seed_link_normalization_plan("abc123", qb_torrent=info, rt_row=rt_row)
     fake_qb = _FakeQBClient(info)
     rt_calls: list[tuple[str, str, bool]] = []
+    wait_calls: list[tuple[bool, bool]] = []
 
     def fake_rt_apply(torrent_hash: str, target_directory: str, *, rpc_url: str, restart: bool = True):
         rt_calls.append((torrent_hash, target_directory, restart))
@@ -209,7 +204,11 @@ def test_apply_cross_seed_link_normalization_preserves_stopped_qb(tmp_path: Path
         timeout_seconds: float = 10.0,
         interval_seconds: float = 0.5,
         reject_bad_state: bool = False,
+        stop_preserved: bool = False,
     ):
+        wait_calls.append((reject_bad_state, stop_preserved))
+        if reject_bad_state and is_rt_bad_terminal_state("stoppedUP", stop_preserved=stop_preserved):
+            return None
         return {"hash": torrent_hash, "directory": expected_directory, "state": "stoppedUP"}
 
     monkeypatch.setattr("hashall.path_normalize.rt_apply_directory_repoint", fake_rt_apply)
@@ -225,6 +224,53 @@ def test_apply_cross_seed_link_normalization_preserves_stopped_qb(tmp_path: Path
     assert result.outcome == "verified"
     assert result.qb_final_save_path == plan.qb_new_save_path
     assert result.rt_final_directory == plan.rt_new_directory
+    assert plan.rt_should_restart is False
+    assert wait_calls and all(call == (True, True) for call in wait_calls)
+
+
+def test_rt_bad_terminal_state_stop_preserved_only_exempts_stopped_states() -> None:
+    # hashall#19: a deliberately preserved stop may end stopped; nothing else is exempt.
+    assert is_rt_bad_terminal_state("stoppedUP") is True
+    assert is_rt_bad_terminal_state("stoppedDL") is True
+    assert is_rt_bad_terminal_state("stoppedUP", stop_preserved=True) is False
+    assert is_rt_bad_terminal_state("stoppedDL", stop_preserved=True) is False
+    assert is_rt_bad_terminal_state("error", stop_preserved=True) is True
+    assert is_rt_bad_terminal_state("pausedDL", stop_preserved=True) is True
+
+
+def test_outcome_stopped_rt_is_bad_unless_stop_preserved() -> None:
+    common = dict(
+        qb_state="stoppedUP",
+        rt_state="stoppedUP",
+        qb_path_converged=True,
+        rt_path_converged=True,
+        recovery_performed=False,
+        ambiguous=False,
+    )
+    assert derive_normalization_outcome_with_context(**common) == "ambiguous_needs_review"
+    assert derive_normalization_outcome_with_context(**common, rt_stop_preserved=True) == "verified"
+    assert (
+        derive_normalization_outcome_with_context(**{**common, "rt_state": "error"}, rt_stop_preserved=True)
+        == "ambiguous_needs_review"
+    )
+
+
+def test_wait_for_rt_target_rejects_stopped_unless_stop_preserved(monkeypatch) -> None:
+    from hashall import path_normalize
+
+    row = {"hash": "abc123", "directory": "/pool/new/Release.One", "state": "stoppedUP"}
+    monkeypatch.setattr(path_normalize, "fetch_rt_status_rows", lambda rpc_url: [row])
+    kwargs = dict(
+        expected_directory="/pool/new/Release.One",
+        rpc_url="http://unused.invalid",
+        timeout_seconds=0.0,
+        interval_seconds=0.0,
+        reject_bad_state=True,
+    )
+    assert path_normalize._wait_for_rt_target("abc123", **kwargs) is None
+    assert path_normalize._wait_for_rt_target("abc123", **kwargs, stop_preserved=True) == row
+    row["state"] = "error"
+    assert path_normalize._wait_for_rt_target("abc123", **kwargs, stop_preserved=True) is None
 
 
 def test_build_cross_seed_link_plan_uses_rt_apply_parent_for_multi_file(tmp_path: Path) -> None:
@@ -308,6 +354,7 @@ def test_apply_cross_seed_link_normalization_tolerates_rt_timeout_then_verifies(
         timeout_seconds: float = 10.0,
         interval_seconds: float = 0.5,
         reject_bad_state: bool = False,
+        stop_preserved: bool = False,
     ):
         wait_calls.append(timeout_seconds)
         return {"hash": torrent_hash, "directory": expected_directory, "state": "checking"}
@@ -426,6 +473,7 @@ def test_apply_cross_seed_link_normalization_marks_qb_checking_as_verifying(tmp_
         timeout_seconds: float = 10.0,
         interval_seconds: float = 0.5,
         reject_bad_state: bool = False,
+        stop_preserved: bool = False,
     ):
         fake_qb.info.state = "checkingUP"
         return {"hash": torrent_hash, "directory": expected_directory, "state": "stalledUP"}
@@ -526,6 +574,7 @@ def test_apply_cross_seed_link_normalization_prefers_verified_rt_row_over_bad_te
         timeout_seconds: float = 10.0,
         interval_seconds: float = 0.5,
         reject_bad_state: bool = False,
+        stop_preserved: bool = False,
     ):
         if timeout_seconds > 0.0:
             return {"hash": torrent_hash, "directory": expected_directory, "state": "checkingDL"}
