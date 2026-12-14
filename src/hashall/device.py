@@ -362,6 +362,21 @@ def get_files_table_name(
         return None
 
     legacy_table = f"files_{int(device_id)}"
+    if files_table_supported:
+        # No devices row holds this id, so nothing vouches for files_<id>. If a
+        # registered row owns that name (directly, or as the table a compat
+        # view selects from), it is another filesystem's catalog reached
+        # through a stale id (#16 A6): refuse rather than read or extend it.
+        owned = {
+            str(row[0])
+            for row in cursor.execute(
+                "SELECT files_table FROM devices WHERE files_table IS NOT NULL AND trim(files_table) <> ''"
+            ).fetchall()
+        }
+        if legacy_table in owned:
+            return None
+        if _view_exists(cursor, legacy_table) and _view_target(cursor, legacy_table) in owned:
+            return None
     if create and not _table_exists(cursor, legacy_table):
         _create_files_table(cursor, legacy_table)
         ensure_files_indexes(cursor, legacy_table, verbose=False)

@@ -1036,6 +1036,13 @@ def payload():
     pass
 
 
+def _payload_sync_fs_uuid_cache():
+    """One sync run resolves every torrent root's filesystem; cache per mount (#16 A5)."""
+    from hashall.fs_utils import filesystem_uuid_cache
+
+    return filesystem_uuid_cache()
+
+
 @payload.command("sync")
 @click.option("--db", type=click.Path(), default=DEFAULT_DB_PATH, help="SQLite DB path.")
 @click.option(
@@ -1135,6 +1142,7 @@ def payload():
     default=None,
     help=f"Override orphan GC fraction limit (default: {0.25}, env: HASHALL_ORPHAN_GC_MAX_PRUNE_FRACTION).",
 )
+@_payload_sync_fs_uuid_cache()
 def payload_sync(
     db,
     source,
@@ -1878,6 +1886,13 @@ def payload_sync(
         print(f"   orphan payloads pruned: {prune_stats['pruned']}")
         if prune_stats["kept_alias_ambiguous"] > 0:
             print(f"   orphan prune skipped (alias-ambiguous): {prune_stats['kept_alias_ambiguous']}")
+        if prune_stats.get("kept_identity_unverified", 0) > 0:
+            print(
+                "   ⛔ orphan prune skipped (filesystem identity unverified): "
+                f"{prune_stats['kept_identity_unverified']}"
+            )
+            for sample in prune_stats.get("identity_unverified_samples", []):
+                print(f"      - {sample}")
         if prune_stats["block_reason"]:
             print(f"   orphan prune blocked: {prune_stats['block_reason']}")
         if prune_stats["samples"]:
@@ -8782,7 +8797,13 @@ def dupes_cmd(db, device, auto_upgrade, show_paths):
 
     # Find duplicates
     print(f"🔍 Finding duplicates on {device_alias}...")
-    duplicates = find_duplicates(device_id, db_path, auto_upgrade=auto_upgrade)
+    from hashall.device import FilesystemIdentityError
+
+    try:
+        duplicates = find_duplicates(device_id, db_path, auto_upgrade=auto_upgrade)
+    except FilesystemIdentityError as exc:
+        click.echo(f"⛔ Filesystem identity check failed; nothing read: {exc}", err=True)
+        raise click.exceptions.Exit(1)
 
     if not duplicates:
         print("✅ No duplicates found!")
@@ -9992,6 +10013,61 @@ def devices_repair_indexes(db, quiet):
     )
 
 
+def _legacy_files_table_refusal(
+    cursor,
+    legacy_table: str,
+    *,
+    fs_uuid: str,
+    mount_point,
+    preferred_mount,
+    sample_size: int = 20,
+):
+    """Return why ``legacy_table`` is not proven to hold ``fs_uuid``'s catalog, or None.
+
+    An empty table holds nothing to misattribute. Otherwise the registered
+    mount must be that live filesystem, and a strict majority of sampled
+    active rows must exist there with the recorded inode and size.
+    """
+    import os
+
+    from hashall import fs_utils
+
+    ident = '"' + legacy_table.replace('"', '""') + '"'
+    total = cursor.execute(f"SELECT COUNT(*) FROM {ident}").fetchone()[0]
+    if not total:
+        return None
+    base = str(preferred_mount or mount_point or "").strip()
+    if not base or not os.path.isdir(base):
+        return f"registered mount {base or '(none)'} is unavailable"
+    live_uuid = fs_utils.get_filesystem_uuid(base)
+    if live_uuid != fs_uuid:
+        return f"registered mount {base} is live filesystem {live_uuid}"
+    columns = {r[1] for r in cursor.execute(f"PRAGMA table_info({ident})").fetchall()}
+    where = "WHERE status = 'active'" if "status" in columns else ""
+    sample = cursor.execute(
+        f"SELECT path, inode, size FROM {ident} {where} ORDER BY rowid LIMIT ?",
+        (int(sample_size),),
+    ).fetchall()
+    if not sample:
+        return f"{total} rows but none active to check against {base}"
+    matched = 0
+    for rel, inode, size in sample:
+        path = str(rel or "")
+        full = path if os.path.isabs(path) else os.path.join(base, path)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if int(st.st_ino) == int(inode or -1) and int(st.st_size) == int(size or -1):
+            matched += 1
+    if matched * 2 <= len(sample):
+        return (
+            f"only {matched}/{len(sample)} sampled rows exist on {base} with the "
+            "recorded inode and size"
+        )
+    return None
+
+
 @devices.command("migrate-files-tables")
 @click.option("--db", type=click.Path(), default=DEFAULT_DB_PATH, help="SQLite DB path.")
 @click.option("--apply", is_flag=True, help="Execute changes. Default is dry-run.")
@@ -10018,7 +10094,7 @@ def devices_migrate_files_tables(db, apply, device_filters, limit, report_json, 
     cursor = conn.cursor()
     rows = list(cursor.execute(
         """
-        SELECT device_id, device_alias, fs_uuid, files_table
+        SELECT device_id, device_alias, fs_uuid, files_table, mount_point, preferred_mount_point
         FROM devices
         WHERE fs_uuid IS NOT NULL AND trim(fs_uuid) <> ''
         ORDER BY device_alias, fs_uuid
@@ -10075,8 +10151,23 @@ def devices_migrate_files_tables(db, apply, device_filters, limit, report_json, 
         target_relation = _relation_type(target_table)
         legacy_relation = _relation_type(legacy_name)
 
+        refusal_reason = None
+        if (
+            filesystem_uuid_is_stable(fs_uuid)
+            and legacy_relation == "table"
+            and target_relation != "table"
+        ):
+            # Applying would rename files_<device_id> into this filesystem's
+            # table. The name only records a kernel st_dev, which is reused
+            # across datasets (issue #12/#16), so require evidence first.
+            refusal_reason = _legacy_files_table_refusal(
+                cursor, legacy_name, fs_uuid=fs_uuid, mount_point=row[4], preferred_mount=row[5]
+            )
+
         if not filesystem_uuid_is_stable(fs_uuid):
             action = "blocked_unstable_fs_uuid"
+        elif refusal_reason is not None:
+            action = "refused_unverified_legacy_table"
         elif current_binding == target_table and target_relation == "table" and legacy_relation in {"table", "view"}:
             action = "noop_already_bound"
         elif target_relation == "table" and not current_binding:
@@ -10100,6 +10191,7 @@ def devices_migrate_files_tables(db, apply, device_filters, limit, report_json, 
                 "target_relation": target_relation,
                 "legacy_relation": legacy_relation,
                 "planned_action": action,
+                "refusal_reason": refusal_reason,
             }
         )
 
@@ -10126,6 +10218,8 @@ def devices_migrate_files_tables(db, apply, device_filters, limit, report_json, 
         report["snapshot_db"] = str(snapshot_path)
 
         for item in report["devices"]:
+            if item["planned_action"] == "refused_unverified_legacy_table":
+                continue
             table_name = ensure_files_table(cursor, item["device_id"], fs_uuid=item["fs_uuid"])
             conn.commit()
             item["applied_table"] = table_name
@@ -10152,6 +10246,11 @@ def devices_migrate_files_tables(db, apply, device_filters, limit, report_json, 
             f"fs_uuid={item['fs_uuid']} target={item['target_table']} "
             f"planned={item['planned_action']}"
         )
+        if item.get("refusal_reason"):
+            click.echo(
+                f"  ⛔ refused: files_{item['device_id']} not proven to be {item['fs_uuid']}: "
+                f"{item['refusal_reason']}"
+            )
 
     if report_json:
         out_path = Path(report_json)
@@ -10160,6 +10259,28 @@ def devices_migrate_files_tables(db, apply, device_filters, limit, report_json, 
         click.echo(f"report_json={out_path}")
 
     conn.close()
+
+
+def _numeric_device_selection_refusal(cursor, fs_uuid, device_id: int):
+    """Why a numeric device_id cannot be trusted to name ``fs_uuid``'s row, or None."""
+    import os
+
+    from hashall import fs_utils
+
+    row = cursor.execute(
+        "SELECT COALESCE(NULLIF(trim(preferred_mount_point), ''), mount_point) FROM devices WHERE fs_uuid = ?",
+        (fs_uuid,),
+    ).fetchone()
+    base = str((row[0] if row else "") or "").strip()
+    if not base or not os.path.isdir(base):
+        return f"its registered mount {base or '(none)'} is unavailable"
+    live_dev = os.stat(base).st_dev
+    if int(live_dev) != int(device_id):
+        return f"its registered mount {base} is now st_dev {live_dev}, so id {device_id} is stale"
+    live_uuid = fs_utils.get_filesystem_uuid(base)
+    if live_uuid != str(fs_uuid or ""):
+        return f"its registered mount {base} is live filesystem {live_uuid}, not {fs_uuid}"
+    return None
 
 
 @devices.command('alias')
@@ -10199,6 +10320,18 @@ def alias_device(current_name, new_alias, db):
             FROM devices WHERE device_id = ?
         """, (int(current_name),))
         device = cursor.fetchone()
+        if device:
+            # A number may be a live st_dev that the kernel has since given to
+            # another dataset (issue #12/#16). Only accept it when it is this
+            # row's filesystem live right now; otherwise the alias would be
+            # attached to a different filesystem than the operator means.
+            reason = _numeric_device_selection_refusal(cursor, device[0], int(device[1]))
+            if reason:
+                conn.close()
+                raise click.ClickException(
+                    f"Refusing to select device by id {current_name}: {reason}. "
+                    "Select it by its current alias instead."
+                )
 
     if not device:
         click.echo(f"Device '{current_name}' not found")
@@ -10461,6 +10594,24 @@ def devices_preferred_mount(device, mount_point, db):
         click.echo(f"Preferred mount point already set to {effective_preferred}")
         conn.close()
         return
+
+    # Every catalog lookup for this filesystem resolves paths under its
+    # preferred mount, so it must be this filesystem live (issue #16).
+    from hashall import fs_utils
+
+    if not Path(mount_point).is_dir():
+        conn.close()
+        raise click.ClickException(
+            f"Refusing preferred mount {mount_point} for {display_name}: not an existing "
+            f"directory, so it cannot be verified as filesystem {fs_uuid}."
+        )
+    live_uuid = fs_utils.get_filesystem_uuid(str(mount_point))
+    if live_uuid != str(fs_uuid or ""):
+        conn.close()
+        raise click.ClickException(
+            f"Refusing preferred mount {mount_point} for {display_name}: it is live "
+            f"filesystem {live_uuid}, not {fs_uuid}."
+        )
 
     cursor.execute(
         """

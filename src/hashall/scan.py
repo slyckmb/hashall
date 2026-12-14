@@ -334,6 +334,28 @@ def _format_eta_short(seconds: float | None) -> str:
     return f"{s}s"
 
 
+def _resolve_collision_table(cursor: sqlite3.Cursor, device_id: int) -> str:
+    """Return the verified files table for a devices-row id (read-only).
+
+    The dupes helpers only read, so they must never create or adopt a table
+    (ensure_files_table did both), and a device_id whose registered mount is
+    now another filesystem must not be read as this one (issue #12/#16).
+    Raises FilesystemIdentityError.
+    """
+    return resolve_verified_files_table(cursor, device_id=device_id).files_table
+
+
+def _verified_collision_table(cursor: sqlite3.Cursor, device_id: int) -> Optional[str]:
+    try:
+        return _resolve_collision_table(cursor, device_id)
+    except FilesystemIdentityError as exc:
+        print(
+            f"⛔ Skipping duplicate lookup for device {device_id}: "
+            f"filesystem identity check failed: {exc}"
+        )
+        return None
+
+
 def find_quick_hash_collisions(device_id: int, db_path: Path) -> Dict[str, list]:
     """
     Find collision groups where multiple files share the same quick_hash.
@@ -356,7 +378,10 @@ def find_quick_hash_collisions(device_id: int, db_path: Path) -> Dict[str, list]
     """
     conn = connect_db(db_path)
     cursor = conn.cursor()
-    table_name = ensure_files_table(cursor, device_id)
+    table_name = _verified_collision_table(cursor, device_id)
+    if table_name is None:
+        conn.close()
+        return {}
 
     # Pull all collision rows in one query (avoid one query per quick_hash).
     rows = _run_with_db_lock_retry(
@@ -400,7 +425,10 @@ def count_quick_hash_collision_groups(device_id: int, db_path: Path) -> int:
     """Count quick-hash collision groups for a device."""
     conn = connect_db(db_path)
     cursor = conn.cursor()
-    table_name = ensure_files_table(cursor, device_id)
+    table_name = _verified_collision_table(cursor, device_id)
+    if table_name is None:
+        conn.close()
+        return 0
 
     row = _run_with_db_lock_retry(
         lambda: cursor.execute(f"""
@@ -425,7 +453,10 @@ def count_quick_hash_distinct_inode_collision_groups(device_id: int, db_path: Pa
     """Count quick-hash collision groups with 2+ distinct inode/path keys."""
     conn = connect_db(db_path)
     cursor = conn.cursor()
-    table_name = ensure_files_table(cursor, device_id)
+    table_name = _verified_collision_table(cursor, device_id)
+    if table_name is None:
+        conn.close()
+        return 0
 
     row = _run_with_db_lock_retry(
         lambda: cursor.execute(f"""
@@ -450,7 +481,10 @@ def count_quick_hash_pending_upgrade_groups(device_id: int, db_path: Path) -> in
     """Count collision groups that still need full-hash upgrade."""
     conn = connect_db(db_path)
     cursor = conn.cursor()
-    table_name = ensure_files_table(cursor, device_id)
+    table_name = _verified_collision_table(cursor, device_id)
+    if table_name is None:
+        conn.close()
+        return 0
 
     row = _run_with_db_lock_retry(
         lambda: cursor.execute(f"""
@@ -491,7 +525,25 @@ def upgrade_collision_group(quick_hash: str, device_id: int, db_path: Path, moun
     """
     conn = connect_db(db_path)
     cursor = conn.cursor()
-    table_name = ensure_files_table(cursor, device_id)
+    # Hashes are written back, so the table must be this device's verified
+    # catalog and mount_point must be that same live filesystem (issue #16).
+    try:
+        from hashall import fs_utils
+
+        verified = resolve_verified_files_table(cursor, device_id=device_id)
+        live_uuid = fs_utils.get_filesystem_uuid(str(mount_point))
+        if live_uuid != verified.fs_uuid:
+            raise FilesystemIdentityError(
+                f"{mount_point} is live filesystem {live_uuid}, not {verified.fs_uuid}."
+            )
+    except FilesystemIdentityError as exc:
+        conn.close()
+        print(
+            f"⛔ Skipping collision group {quick_hash[:8]} for device {device_id}: "
+            f"filesystem identity check failed: {exc}"
+        )
+        return []
+    table_name = verified.files_table
 
     # Get all files with this quick_hash (include inode for deduplication)
     rows = _run_with_db_lock_retry(
@@ -623,6 +675,14 @@ def find_duplicates(device_id: int, db_path: Path, auto_upgrade: bool = True) ->
         4. Return only groups with 2+ files (true duplicates)
     """
     from collections import defaultdict
+
+    # Fail closed before any lookup: an unverifiable device must not read as
+    # "no duplicates". Raises FilesystemIdentityError.
+    conn = connect_db(db_path)
+    try:
+        _resolve_collision_table(conn.cursor(), device_id)
+    finally:
+        conn.close()
 
     if auto_upgrade:
         collision_count = count_quick_hash_collision_groups(device_id, db_path)

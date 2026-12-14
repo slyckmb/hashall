@@ -2,10 +2,13 @@
 Tests for hashall devices CLI commands.
 """
 
+import os
+import shutil
 import unittest
 import tempfile
 import sqlite3
 import json
+from unittest import mock
 from pathlib import Path
 from click.testing import CliRunner
 from hashall.cli import cli
@@ -23,6 +26,19 @@ class TestDevicesCLI(unittest.TestCase):
         # Initialize database with schema
         from hashall.model import connect_db
         self.conn = connect_db(self.db_path)
+
+    def _fake_fs_uuid(self, mapping):
+        """Report ``mapping[root]`` as the live fs_uuid for paths under each root."""
+        def fake(path):
+            p = os.path.abspath(str(path))
+            for root, fs_uuid in mapping.items():
+                if p == root or p.startswith(root + os.sep):
+                    return fs_uuid
+            return "zfs-unrelated"
+
+        patcher = mock.patch("hashall.fs_utils.get_filesystem_uuid", side_effect=fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         """Clean up temporary database."""
@@ -92,18 +108,25 @@ class TestDevicesCLI(unittest.TestCase):
         """migrate-files-tables apply should snapshot first and bind stable tables."""
         from hashall.device import ensure_files_table
 
+        # #16: renaming a legacy table now needs proof that its rows live on
+        # the registered mount, so model a live mount holding sample.bin.
+        mount = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, mount, True)
+        sample = mount / "sample.bin"
+        sample.write_bytes(b"x" * 123)
+        self._fake_fs_uuid({str(mount): "zfs-pool-50"})
         cursor = self.conn.cursor()
         ensure_files_table(cursor, 50)
         cursor.execute(
             "INSERT INTO files_50 (path, size, mtime, sha256, inode, status) VALUES (?, ?, ?, ?, ?, 'active')",
-            ("sample.bin", 123, 1.0, "hash-sample", 5001),
+            ("sample.bin", 123, 1.0, "hash-sample", sample.stat().st_ino),
         )
         cursor.execute(
             """
             INSERT INTO devices (fs_uuid, device_id, device_alias, mount_point, preferred_mount_point)
             VALUES (?, ?, ?, ?, ?)
             """,
-            ("zfs-pool-50", 50, "pool", "/pool", "/pool"),
+            ("zfs-pool-50", 50, "pool", str(mount), str(mount)),
         )
         cursor.execute("UPDATE devices SET files_table = NULL WHERE device_id = 50")
         self.conn.commit()
@@ -336,6 +359,12 @@ class TestDevicesCLI(unittest.TestCase):
     def test_devices_alias_by_device_id(self):
         """Test updating alias using device_id."""
         # Insert test device without initial alias
+        # #16: a numeric id is only trusted when it is the row's live st_dev
+        # on that filesystem, so model a live mount for the row.
+        mount = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, mount, True)
+        self._fake_fs_uuid({str(mount): "test-uuid-2"})
+        live_dev = os.stat(mount).st_dev
         cursor = self.conn.cursor()
         cursor.execute("""
             INSERT INTO devices (
@@ -343,18 +372,18 @@ class TestDevicesCLI(unittest.TestCase):
             ) VALUES (?, ?, ?)
         """, (
             "test-uuid-2",
-            50,
-            "/stash"
+            live_dev,
+            str(mount)
         ))
         self.conn.commit()
 
-        # Update alias: 50 -> stash
+        # Update alias: <live_dev> -> stash
         runner = CliRunner()
-        result = runner.invoke(cli, ['devices', 'alias', '50', 'stash', '--db', str(self.db_path)])
+        result = runner.invoke(cli, ['devices', 'alias', str(live_dev), 'stash', '--db', str(self.db_path)])
 
         # Check success
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("Updated alias: 50 -> stash", result.output)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"Updated alias: {live_dev} -> stash", result.output)
 
         # Verify in database
         cursor.execute("SELECT device_alias FROM devices WHERE fs_uuid = ?", ("test-uuid-2",))
@@ -627,6 +656,10 @@ class TestDevicesCLI(unittest.TestCase):
 
     def test_devices_preferred_mount_set_by_alias(self):
         """Test setting preferred mount point by alias."""
+        # #16: the new preferred mount must be this filesystem live.
+        new_mount = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, new_mount, True)
+        self._fake_fs_uuid({str(new_mount): "pref-uuid-2"})
         cursor = self.conn.cursor()
         cursor.execute("""
             INSERT INTO devices (
@@ -643,21 +676,25 @@ class TestDevicesCLI(unittest.TestCase):
         runner = CliRunner()
         result = runner.invoke(
             cli,
-            ['devices', 'preferred-mount', 'stash', '/mnt/stash', '--db', str(self.db_path)]
+            ['devices', 'preferred-mount', 'stash', str(new_mount), '--db', str(self.db_path)]
         )
 
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("Updated preferred mount point: stash -> /mnt/stash", result.output)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"Updated preferred mount point: stash -> {new_mount}", result.output)
 
         cursor.execute(
             "SELECT preferred_mount_point FROM devices WHERE fs_uuid = ?",
             ("pref-uuid-2",)
         )
         preferred = cursor.fetchone()[0]
-        self.assertEqual(preferred, "/mnt/stash")
+        self.assertEqual(preferred, str(new_mount))
 
     def test_devices_preferred_mount_set_by_device_id(self):
         """Test setting preferred mount point by device_id."""
+        # #16: the new preferred mount must be this filesystem live.
+        new_mount = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, new_mount, True)
+        self._fake_fs_uuid({str(new_mount): "pref-uuid-4"})
         cursor = self.conn.cursor()
         cursor.execute("""
             INSERT INTO devices (
@@ -674,10 +711,10 @@ class TestDevicesCLI(unittest.TestCase):
         runner = CliRunner()
         result = runner.invoke(
             cli,
-            ['devices', 'preferred-mount', '63', '/mnt/data', '--db', str(self.db_path)]
+            ['devices', 'preferred-mount', '63', str(new_mount), '--db', str(self.db_path)]
         )
 
-        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("Updated preferred mount point", result.output)
 
         cursor.execute(
@@ -685,7 +722,7 @@ class TestDevicesCLI(unittest.TestCase):
             ("pref-uuid-4",)
         )
         preferred = cursor.fetchone()[0]
-        self.assertEqual(preferred, "/mnt/data")
+        self.assertEqual(preferred, str(new_mount))
 
     def test_devices_preferred_mount_rejects_relative_path(self):
         """Test preferred-mount rejects relative paths."""

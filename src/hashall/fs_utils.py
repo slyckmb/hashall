@@ -3,6 +3,7 @@
 import os
 import subprocess
 import shutil
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Dict, Optional, Sequence
 from pathlib import Path
@@ -14,7 +15,59 @@ def filesystem_uuid_is_stable(fs_uuid: Optional[str]) -> bool:
     return bool(value) and not value.startswith("dev-")
 
 
+# Per-run cache for get_filesystem_uuid (issue #16 A5). It is only active
+# inside ``filesystem_uuid_cache()``, so long-lived processes and unrelated
+# callers always see a fresh lookup.
+#
+# Key choice: (st_dev, mount root), where the mount root is the highest
+# ancestor of the path with the same st_dev. A bare st_dev is not enough:
+# kernel device numbers are reused across ZFS datasets (issue #12), and a
+# path's st_dev alone cannot say which mount it sits under. Within one run,
+# st_dev is unique among mounted filesystems and the mount root pins which
+# mount it is, so two different datasets never share a key unless one is
+# unmounted and another mounted at the same place with the same st_dev
+# mid-run. Fallback ``dev-*`` values are never cached.
+_FS_UUID_RUN_CACHE: Optional[Dict[tuple, str]] = None
+
+
+@contextmanager
+def filesystem_uuid_cache():
+    """Cache filesystem UUID lookups per mount for the duration of a run."""
+    global _FS_UUID_RUN_CACHE
+    previous = _FS_UUID_RUN_CACHE
+    _FS_UUID_RUN_CACHE = {} if previous is None else previous
+    try:
+        yield
+    finally:
+        _FS_UUID_RUN_CACHE = previous
+
+
+def _live_mount_key(path: str) -> Optional[tuple]:
+    try:
+        current = os.path.realpath(path)
+        dev = os.stat(current).st_dev
+        while True:
+            parent = os.path.dirname(current)
+            if parent == current or os.stat(parent).st_dev != dev:
+                return (dev, current)
+            current = parent
+    except OSError:
+        return None
+
+
 def get_filesystem_uuid(path: str) -> str:
+    """Return the persistent filesystem UUID for a path (see _get_filesystem_uuid)."""
+    cache = _FS_UUID_RUN_CACHE
+    key = _live_mount_key(path) if cache is not None else None
+    if key is not None and key in cache:
+        return cache[key]
+    value = _get_filesystem_uuid(path)
+    if key is not None and not value.startswith("dev-"):
+        cache[key] = value
+    return value
+
+
+def _get_filesystem_uuid(path: str) -> str:
     """
     Get persistent filesystem UUID for a path.
 
