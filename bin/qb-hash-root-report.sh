@@ -134,7 +134,7 @@ REPORT_HASH_NDJSON_OUT="$hash_ndjson_out" \
 REPORT_HASH_TSV_OUT="$hash_tsv_out" \
 REPORT_ROOT_TSV_OUT="$root_tsv_out" \
 REPORT_SUMMARY_MD_OUT="$summary_md_out" \
-python - <<'PY'
+"${PYTHON:-python3}" - <<'PY'
 import csv
 import json
 import os

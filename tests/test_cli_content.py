@@ -713,7 +713,15 @@ def test_rt_session_reset_verifies_after_load_timeout(tmp_path: Path, monkeypatc
 
     import hashall.rtorrent as rtorrent_mod
 
+    def fake_multicall(call_list, *args, **kwargs):
+        # Recheck path (d.stop/d.close/d.check_hash/d.open) must stay offline;
+        # unmocked, this reached the live rTorrent (hashall#18).
+        names = [call[0] for call in call_list]
+        calls.extend(names)
+        return names
+
     monkeypatch.setattr(rtorrent_mod, "rt_xmlrpc_call", fake_call)
+    monkeypatch.setattr(rtorrent_mod, "rt_xmlrpc_multicall", fake_multicall)
     result = rt_reset_torrent_session(
         "aaa111",
         target_directory=str(target),

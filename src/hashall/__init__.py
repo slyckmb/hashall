@@ -1,8 +1,8 @@
 
 # gptrail: pyco-hashall-003-26Jun25-smart-verify-2cfc4c
 # Script: src/hashall/__init__.py
-# Version: 0.8.83
-# Last-updated: 2026-12-12T20:40:00-05:00
+# Version: 0.8.84
+# Last-updated: 2026-12-13T23:30:00-05:00
 # v0.8.78: feat: Phase 3 single periodic add-only RT->qB reconciler (PR #10, Issue #6).
 # v0.8.79: fix: reconciler safety brake stays active through verification polling,
 #   and live RT fault confirmation no longer normalizes unrecognized XML-RPC
@@ -17,4 +17,7 @@
 #   new `doctor repair-liveness`, `sha256-files`, `sha256-lookup`.
 # v0.8.82: fix: verify filesystem identity before catalog lookups that act on files (PR #15).
 # v0.8.83: harden live qB pre-mutation authority and clarify reconciler/drift UX (PR #11).
-__version__ = "0.8.83"
+# v0.8.84: test: autouse guard blocks network connections from the test suite (stopped
+#   unmocked calls reaching the live rTorrent); fix 2 leaking tests, a stale qB relocation
+#   test, and bin/qb-hash-root-report.sh `python` -> python3 (Issue #18).
+__version__ = "0.8.84"
