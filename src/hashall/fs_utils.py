@@ -3,6 +3,7 @@
 import os
 import subprocess
 import shutil
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Dict, Optional, Sequence
 from pathlib import Path
@@ -14,7 +15,106 @@ def filesystem_uuid_is_stable(fs_uuid: Optional[str]) -> bool:
     return bool(value) and not value.startswith("dev-")
 
 
+# Per-run cache for get_filesystem_uuid (issue #16 A5). It is only active
+# inside ``filesystem_uuid_cache()``, so long-lived processes and unrelated
+# callers always see a fresh lookup.
+#
+# Key choice: the kernel mount the path resolves to, read from
+# /proc/self/mountinfo (mount id + mount point, longest matching mount
+# point wins; the last entry wins for stacked mounts), plus st_dev. Neither
+# st_dev nor an st_dev-change walk can find a mount boundary: kernel device
+# numbers are reused across ZFS datasets (issue #12), so nested or adjacent
+# datasets can share one st_dev. A path whose mount cannot be identified
+# from mountinfo gets no key and is never cached. Fallback ``dev-*`` values
+# are never cached. The mount table is read once per run.
+_FS_UUID_RUN_CACHE: Optional[Dict[tuple, str]] = None
+_MOUNT_TABLE_RUN: Optional[list] = None
+
+_MOUNTINFO_PATH = "/proc/self/mountinfo"
+
+
+@contextmanager
+def filesystem_uuid_cache():
+    """Cache filesystem UUID lookups per mount for the duration of a run."""
+    global _FS_UUID_RUN_CACHE, _MOUNT_TABLE_RUN
+    previous = (_FS_UUID_RUN_CACHE, _MOUNT_TABLE_RUN)
+    if _FS_UUID_RUN_CACHE is None:
+        _FS_UUID_RUN_CACHE = {}
+        _MOUNT_TABLE_RUN = None
+    try:
+        yield
+    finally:
+        _FS_UUID_RUN_CACHE, _MOUNT_TABLE_RUN = previous
+
+
+def _unescape_mountinfo(field: str) -> str:
+    out = []
+    i = 0
+    while i < len(field):
+        if field[i] == "\\" and i + 3 < len(field) and field[i + 1:i + 4].isdigit():
+            out.append(chr(int(field[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(field[i])
+            i += 1
+    return "".join(out)
+
+
+def _read_mount_table() -> list:
+    """Return [(mount_id, mount_point), ...] in mountinfo order, or [] if unreadable."""
+    table = []
+    try:
+        with open(_MOUNTINFO_PATH, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) < 5:
+                    continue
+                table.append((fields[0], _unescape_mountinfo(fields[4])))
+    except OSError:
+        return []
+    return table
+
+
+def _mount_table() -> list:
+    """The mount table, read once per run; read fresh (and not kept) outside a run."""
+    global _MOUNT_TABLE_RUN
+    if _FS_UUID_RUN_CACHE is None:
+        return _read_mount_table()
+    if _MOUNT_TABLE_RUN is None:
+        _MOUNT_TABLE_RUN = _read_mount_table()
+    return _MOUNT_TABLE_RUN
+
+
+def _live_mount_key(path: str) -> Optional[tuple]:
+    """(mount_id, mount_point, st_dev) of the mount holding ``path``, or None."""
+    try:
+        current = os.path.realpath(path)
+        dev = os.stat(current).st_dev
+    except OSError:
+        return None
+    best = None
+    for mount_id, mount_point in _mount_table():
+        if mount_point == "/" or current == mount_point or current.startswith(mount_point.rstrip("/") + os.sep):
+            if best is None or len(mount_point) >= len(best[1]):
+                best = (mount_id, mount_point)
+    if best is None:
+        return None
+    return (best[0], best[1], dev)
+
+
 def get_filesystem_uuid(path: str) -> str:
+    """Return the persistent filesystem UUID for a path (see _get_filesystem_uuid)."""
+    cache = _FS_UUID_RUN_CACHE
+    key = _live_mount_key(path) if cache is not None else None
+    if key is not None and key in cache:
+        return cache[key]
+    value = _get_filesystem_uuid(path)
+    if key is not None and not value.startswith("dev-"):
+        cache[key] = value
+    return value
+
+
+def _get_filesystem_uuid(path: str) -> str:
     """
     Get persistent filesystem UUID for a path.
 

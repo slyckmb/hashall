@@ -54,17 +54,23 @@ def _create_identity_db(tmp_path: Path) -> Path:
     return db_path
 
 
-def test_repairs_payload_from_current_device_id(tmp_path):
+def test_repairs_payload_from_current_device_id(tmp_path, monkeypatch):
+    # #16: device_id inference needs the row's mount to be that fs live.
+    mount = tmp_path / "stash_media"
+    mount.mkdir()
+    monkeypatch.setattr(
+        "hashall.fs_utils.get_filesystem_uuid",
+        lambda p: "fs-stash" if str(p).startswith(str(mount)) else "zfs-other",
+    )
     db_path = _create_identity_db(tmp_path)
     conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        INSERT INTO devices (device_id, fs_uuid, mount_point, preferred_mount_point)
-        VALUES (50, 'fs-stash', '/stash/media', '/stash/media');
-
-        INSERT INTO payloads (payload_id, payload_hash, device_id, fs_uuid, root_path)
-        VALUES (1, 'hash-a', 50, NULL, '/stash/media/torrents/seeding/A');
-        """
+    conn.execute(
+        "INSERT INTO devices (device_id, fs_uuid, mount_point, preferred_mount_point) VALUES (50, 'fs-stash', ?, ?)",
+        (str(mount), str(mount)),
+    )
+    conn.execute(
+        "INSERT INTO payloads (payload_id, payload_hash, device_id, fs_uuid, root_path) VALUES (1, 'hash-a', 50, NULL, ?)",
+        (str(mount / "torrents/seeding/A"),),
     )
     conn.commit()
     conn.close()

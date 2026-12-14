@@ -268,11 +268,12 @@ def _catalog_rows_for_inodes(
     conn: sqlite3.Connection,
     *,
     inodes: set[int],
+    tables: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not inodes:
         return []
     out: list[dict[str, Any]] = []
-    for table in _files_tables(conn):
+    for table in (_files_tables(conn) if tables is None else list(tables)):
         if not (_has_column(conn, table, "path") and _has_column(conn, table, "inode")):
             continue
         has_status = _has_column(conn, table, "status")
@@ -334,6 +335,59 @@ def _matching_source_catalog_tables(
     return tables
 
 
+def _catalog_has_registered_devices(conn: sqlite3.Connection) -> bool:
+    try:
+        return conn.execute("SELECT 1 FROM devices LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def _verified_rows_for_source_inodes(
+    conn: sqlite3.Connection,
+    source_files: list[SourceFile],
+) -> tuple[list[dict[str, Any]], set[str], list[str]]:
+    """Inode refs scoped to each source filesystem's verified files table.
+
+    An inode number is only unique within one filesystem, so matching it
+    across every files_* table pulls in unrelated files from other datasets
+    (issue #16). Kernel st_dev is reused across ZFS datasets, so it is not a
+    grouping key: every source file's live filesystem identity is looked up
+    (cached per mount for this call), files are grouped by that fs_uuid, and
+    each group is resolved from its live path. A group whose identity cannot
+    be verified contributes no rows and a blocker; the caller then offers
+    nothing for cleanup.
+    """
+    from hashall import fs_utils
+    from hashall.device import FilesystemIdentityError, resolve_verified_files_table
+
+    groups: dict[str, list[SourceFile]] = {}
+    with fs_utils.filesystem_uuid_cache():
+        for item in source_files:
+            live_uuid = fs_utils.get_filesystem_uuid(str(item.path))
+            groups.setdefault(str(live_uuid), []).append(item)
+    rows: list[dict[str, Any]] = []
+    tables: set[str] = set()
+    blockers: list[str] = []
+    for live_uuid, files in sorted(groups.items()):
+        representative = files[0].path
+        try:
+            verified = resolve_verified_files_table(
+                conn.cursor(), live_path=representative, fs_uuid=live_uuid
+            )
+        except FilesystemIdentityError as exc:
+            blockers.append(f"{representative}: {exc}")
+            continue
+        tables.add(verified.files_table)
+        rows.extend(
+            _catalog_rows_for_inodes(
+                conn,
+                inodes={item.inode for item in files},
+                tables=[verified.files_table],
+            )
+        )
+    return rows, tables, blockers
+
+
 def build_source_inode_manifest(
     *,
     source_roots: Iterable[Path],
@@ -363,15 +417,23 @@ def build_source_inode_manifest(
 
     catalog_matches: list[dict[str, Any]] = []
     catalog_tables_used: set[str] = set()
+    identity_blockers: list[str] = []
     if catalog_path:
         conn = sqlite3.connect(f"file:{Path(catalog_path).expanduser().resolve()}?mode=ro", uri=True)
         try:
-            catalog_tables_used = _matching_source_catalog_tables(conn, all_source_files)
-            rows = _catalog_rows_for_inodes(conn, inodes=source_inodes)
+            verified_mode = _catalog_has_registered_devices(conn)
+            if verified_mode:
+                rows, catalog_tables_used, identity_blockers = _verified_rows_for_source_inodes(
+                    conn, all_source_files
+                )
+            else:
+                # Legacy catalog with no devices registry: nothing to verify against.
+                catalog_tables_used = _matching_source_catalog_tables(conn, all_source_files)
+                rows = _catalog_rows_for_inodes(conn, inodes=source_inodes)
         finally:
             conn.close()
         for row in rows:
-            if catalog_tables_used and row["table"] not in catalog_tables_used:
+            if not verified_mode and catalog_tables_used and row["table"] not in catalog_tables_used:
                 continue
             path = row["path"]
             aliases = sorted(path_aliases(path))
@@ -379,7 +441,9 @@ def build_source_inode_manifest(
             protected = under_any(path, library_prefixes)
             target = under_any(path, target_prefixes)
             repair = is_repair_path(path)
-            cleanup_candidate = bool(repair and not protected and not target)
+            # Any unverified source filesystem leaves the inode picture
+            # incomplete, so nothing is offered for deletion (fail closed).
+            cleanup_candidate = bool(repair and not protected and not target and not identity_blockers)
             catalog_matches.append(
                 {
                     **row,
@@ -392,7 +456,8 @@ def build_source_inode_manifest(
                     "existing_cleanup_paths_after_verify": existing_aliases if cleanup_candidate else [],
                     "cleanup_blockers": (
                         ["library_anchor"] if protected else []
-                    ) + (["target_path"] if target else []),
+                    ) + (["target_path"] if target else [])
+                    + (["catalog_identity_unverified"] if identity_blockers else []),
                 }
             )
 
@@ -419,6 +484,7 @@ def build_source_inode_manifest(
         "library_roots": sorted(library_prefixes),
         "catalog": str(catalog_path) if catalog_path else "",
         "catalog_tables_used": sorted(catalog_tables_used),
+        "catalog_identity_blockers": identity_blockers,
         "summary": {
             "source_files": len(all_source_files),
             "source_unique_inodes": len({(item.dev, item.inode) for item in all_source_files}),

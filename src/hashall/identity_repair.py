@@ -235,6 +235,52 @@ def _pick_majority(items: Iterable[Tuple[int, str]], reason: str) -> Optional[Tu
     return winner[0], winner[1], reason
 
 
+def _live_fs_uuid(path: str, cache: Dict[str, Optional[str]]) -> Optional[str]:
+    """Live fs_uuid of an existing path (None when it does not exist), cached per path."""
+    import os
+
+    from hashall import fs_utils
+
+    if path not in cache:
+        cache[path] = fs_utils.get_filesystem_uuid(path) if os.path.exists(path) else None
+    return cache[path]
+
+
+def _device_id_target(
+    by_id: Dict[int, DeviceInfo],
+    device_id,
+    path_hint: str,
+    *,
+    allow_bind_aliases: bool,
+    live_cache: Dict[str, Optional[str]],
+) -> Optional[DeviceInfo]:
+    """Map a stored device_id to its devices row only when live evidence agrees.
+
+    A device_id is a kernel st_dev, reused across datasets (issue #12): the row
+    that holds it now may be a different filesystem than the one the stale row
+    was recorded on. Accept the row only when the row's path lies under that
+    row's registered mount, the mount is that fs_uuid live, and the path itself
+    (when it exists) is on that filesystem. Otherwise return None so the row
+    falls through to other evidence or stays unresolved (issue #16).
+    """
+    if device_id is None:
+        return None
+    info = by_id.get(int(device_id))
+    if info is None:
+        return None
+    for candidate, _reason in _path_alias_candidates(path_hint, allow_bind_aliases=allow_bind_aliases):
+        for base in (info.preferred_mount_point, info.mount_point):
+            if not base or not _is_under(candidate, base):
+                continue
+            if _live_fs_uuid(base, live_cache) != info.fs_uuid:
+                continue
+            live_path_uuid = _live_fs_uuid(candidate, live_cache)
+            if live_path_uuid is not None and live_path_uuid != info.fs_uuid:
+                return None
+            return info
+    return None
+
+
 def _payload_candidates(conn: sqlite3.Connection) -> List[sqlite3.Row]:
     return conn.execute(
         """
@@ -297,7 +343,16 @@ def _infer_payload_target(
     prefixes: List[Tuple[str, DeviceInfo]],
     *,
     allow_bind_aliases: bool,
+    live_cache: Optional[Dict[str, Optional[str]]] = None,
 ) -> Optional[Tuple[int, str, str]]:
+    live_cache = {} if live_cache is None else live_cache
+    root_hint = str(row["root_path"] or "")
+
+    def _by_dev(dev) -> Optional[DeviceInfo]:
+        return _device_id_target(
+            by_id, dev, root_hint, allow_bind_aliases=allow_bind_aliases, live_cache=live_cache
+        )
+
     current_fs = str(row["fs_uuid"] or "").strip()
     if current_fs and current_fs in by_uuid:
         info = by_uuid[current_fs]
@@ -305,7 +360,7 @@ def _infer_payload_target(
 
     current_dev = row["device_id"]
     if current_dev is not None:
-        info = by_id.get(int(current_dev))
+        info = _by_dev(current_dev)
         if info:
             return info.device_id, info.fs_uuid, "payload_current_device_id"
 
@@ -325,9 +380,8 @@ def _infer_payload_target(
             info = by_uuid[rel_fs]
             linked_pairs.append((info.device_id, info.fs_uuid))
             continue
-        rel_dev = rel[0]
-        if rel_dev is not None and int(rel_dev) in by_id:
-            info = by_id[int(rel_dev)]
+        info = _by_dev(rel[0])
+        if info:
             linked_pairs.append((info.device_id, info.fs_uuid))
     inferred = _pick_majority(linked_pairs, "payload_linked_torrent_identity")
     if inferred:
@@ -350,9 +404,8 @@ def _infer_payload_target(
                 info = by_uuid[peer_fs]
                 peer_pairs.append((info.device_id, info.fs_uuid))
                 continue
-            peer_dev = peer[0]
-            if peer_dev is not None and int(peer_dev) in by_id:
-                info = by_id[int(peer_dev)]
+            info = _by_dev(peer[0])
+            if info:
                 peer_pairs.append((info.device_id, info.fs_uuid))
         inferred = _pick_majority(peer_pairs, "payload_peer_payload_hash")
         if inferred:
@@ -374,7 +427,16 @@ def _infer_torrent_target(
     *,
     pending_payload_targets: Dict[int, Tuple[int, str]],
     allow_bind_aliases: bool,
+    live_cache: Optional[Dict[str, Optional[str]]] = None,
 ) -> Optional[Tuple[int, str, str]]:
+    live_cache = {} if live_cache is None else live_cache
+    save_hint = str(row["save_path"] or "")
+
+    def _by_dev(dev) -> Optional[DeviceInfo]:
+        return _device_id_target(
+            by_id, dev, save_hint, allow_bind_aliases=allow_bind_aliases, live_cache=live_cache
+        )
+
     current_fs = str(row["fs_uuid"] or "").strip()
     if current_fs and current_fs in by_uuid:
         info = by_uuid[current_fs]
@@ -382,7 +444,7 @@ def _infer_torrent_target(
 
     current_dev = row["device_id"]
     if current_dev is not None:
-        info = by_id.get(int(current_dev))
+        info = _by_dev(current_dev)
         if info:
             return info.device_id, info.fs_uuid, "torrent_current_device_id"
 
@@ -405,9 +467,8 @@ def _infer_torrent_target(
             if p_fs in by_uuid:
                 info = by_uuid[p_fs]
                 return info.device_id, info.fs_uuid, "torrent_linked_payload_fs_uuid"
-            p_dev = payload_row[0]
-            if p_dev is not None and int(p_dev) in by_id:
-                info = by_id[int(p_dev)]
+            info = _by_dev(payload_row[0])
+            if info:
                 return info.device_id, info.fs_uuid, "torrent_linked_payload_device_id"
 
     save_path = str(row["save_path"] or "")
@@ -424,7 +485,9 @@ def _infer_scan_session_target(
     prefixes: List[Tuple[str, DeviceInfo]],
     *,
     allow_bind_aliases: bool,
+    live_cache: Optional[Dict[str, Optional[str]]] = None,
 ) -> Optional[Tuple[int, str, str]]:
+    live_cache = {} if live_cache is None else live_cache
     current_fs = str(row["fs_uuid"] or "").strip()
     if current_fs and current_fs in by_uuid:
         info = by_uuid[current_fs]
@@ -432,7 +495,13 @@ def _infer_scan_session_target(
 
     current_dev = row["device_id"]
     if current_dev is not None:
-        info = by_id.get(int(current_dev))
+        info = _device_id_target(
+            by_id,
+            current_dev,
+            str(row["root_path"] or ""),
+            allow_bind_aliases=allow_bind_aliases,
+            live_cache=live_cache,
+        )
         if info:
             return info.device_id, info.fs_uuid, "scan_session_current_device_id"
 
@@ -465,6 +534,7 @@ def run_identity_repair(
         unresolved: List[Dict[str, str]] = []
         reason_counts: Counter[str] = Counter()
         pending_payload_targets: Dict[int, Tuple[int, str]] = {}
+        live_cache: Dict[str, Optional[str]] = {}
 
         payload_rows = _payload_candidates(conn)
         torrent_rows = _torrent_candidates(conn)
@@ -478,6 +548,7 @@ def run_identity_repair(
                 by_uuid,
                 prefixes,
                 allow_bind_aliases=allow_bind_aliases,
+                live_cache=live_cache,
             )
             if not inferred:
                 unresolved.append(
@@ -520,6 +591,7 @@ def run_identity_repair(
                 prefixes,
                 pending_payload_targets=pending_payload_targets,
                 allow_bind_aliases=allow_bind_aliases,
+                live_cache=live_cache,
             )
             if not inferred:
                 unresolved.append(
@@ -559,6 +631,7 @@ def run_identity_repair(
                 by_uuid,
                 prefixes,
                 allow_bind_aliases=allow_bind_aliases,
+                live_cache=live_cache,
             )
             if not inferred:
                 unresolved.append(

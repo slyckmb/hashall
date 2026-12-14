@@ -13,7 +13,7 @@ import sqlite3
 import time
 from typing import Any, Iterable
 
-from hashall.fs_utils import get_mount_point
+from hashall.fs_utils import filesystem_uuid_cache, get_mount_point
 from hashall.pathing import canonicalize_path, remap_to_mount_alias
 from hashall.qbittorrent import DEFAULT_QB_CACHE_FILE
 from hashall.rt_cache import DEFAULT_RT_SHARED_CACHE_FILE
@@ -589,6 +589,41 @@ class _AnchorScanResult:
         }
 
 
+def _verified_catalog_table_paths(
+    conn: sqlite3.Connection, paths: Iterable[str]
+) -> tuple[dict[str, list[str]] | None, list[str]]:
+    """Group live paths by their verified files table (issue #16).
+
+    Returns ``(None, [])`` for a legacy catalog with no devices registry, whose
+    tables carry no identity to verify. Otherwise each path that exists is
+    resolved from its live filesystem; paths that do not resolve are left out
+    (with a blocker) instead of being matched against an arbitrary table, so
+    an empty map means "unknown".
+    """
+    try:
+        registered = conn.execute("SELECT 1 FROM devices LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        registered = False
+    if not registered:
+        return None, []
+    from hashall.device import FilesystemIdentityError, resolve_verified_files_table
+
+    out: dict[str, list[str]] = {}
+    blockers: list[str] = []
+    for raw in paths:
+        path = str(raw or "").rstrip("/")
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            table = resolve_verified_files_table(conn.cursor(), live_path=path).files_table
+        except FilesystemIdentityError as exc:
+            blockers.append(f"catalog_filesystem_identity_unverified:{path}:{exc}")
+            continue
+        if path not in out.setdefault(table, []):
+            out[table].append(path)
+    return out, blockers
+
+
 class _Sha256ContentMatcher:
     """Match payload files to ARR library files by SHA256 content identity.
 
@@ -644,9 +679,33 @@ class _Sha256ContentMatcher:
                         blockers=["sha256_matcher_no_files_tables"],
                     )
 
+                payload_map, identity_blockers = _verified_catalog_table_paths(conn, raw_paths)
+                library_tables = tables
+                if payload_map is not None:
+                    # Registered catalog: a payload path is only looked up in
+                    # its own filesystem's verified table, and library matches
+                    # only in the library roots' verified tables (issue #16).
+                    library_map, library_blockers = _verified_catalog_table_paths(
+                        conn, self.policy.arr_library_roots
+                    )
+                    if not payload_map or not library_map:
+                        return _AnchorScanResult(
+                            has_arr_anchor=None,
+                            source="sha256_dupe",
+                            blockers=[
+                                "sha256_matcher_filesystem_identity_unverified",
+                                *identity_blockers,
+                                *library_blockers,
+                            ],
+                        )
+                    library_tables = sorted(library_map)
+                    lookups = [(path, [table]) for table, ps in sorted(payload_map.items()) for path in ps]
+                else:
+                    lookups = [(raw_path, tables) for raw_path in raw_paths]
+
                 sha256_map: dict[str, tuple[str, int]] = {}
-                for raw_path in raw_paths:
-                    sha256_val, size_val = self._lookup_file_sha256(conn, tables, raw_path)
+                for raw_path, lookup_tables in lookups:
+                    sha256_val, size_val = self._lookup_file_sha256(conn, lookup_tables, raw_path)
                     if sha256_val:
                         sha256_map[raw_path] = (sha256_val, size_val)
 
@@ -661,7 +720,7 @@ class _Sha256ContentMatcher:
                 anchor_paths: list[str] = []
                 unique_pairs = set(sha256_map.values())
                 for sha256_val, size_val in unique_pairs:
-                    for anchor in self._find_library_matches(conn, tables, sha256_val, size_val):
+                    for anchor in self._find_library_matches(conn, library_tables, sha256_val, size_val):
                         if anchor not in anchor_paths:
                             anchor_paths.append(anchor)
 
@@ -874,9 +933,22 @@ class _PlacementAnchorScanner:
                 tables = self._catalog_files_tables(conn)
                 if not tables:
                     return _AnchorScanResult(has_arr_anchor=None, source="catalog", blockers=["catalog_files_tables_missing"])
+                paths = tuple(paths)
+                # Registered catalog: hardlink anchors share the payload's
+                # filesystem, so only that filesystem's verified table is read;
+                # an unresolvable path is unknown, never another table's rows.
+                verified_map, identity_blockers = _verified_catalog_table_paths(conn, paths)
+                if verified_map is not None:
+                    if not verified_map:
+                        return _AnchorScanResult(
+                            has_arr_anchor=None,
+                            source="catalog",
+                            blockers=["catalog_filesystem_identity_unverified", *identity_blockers],
+                        )
+                    tables = sorted(verified_map)
                 anchor_paths: list[str] = []
                 payload_files_checked = 0
-                blockers: list[str] = []
+                blockers: list[str] = [*identity_blockers]
                 for table in tables:
                     if not self._catalog_table_has_column(conn, table, "path") or not self._catalog_table_has_column(conn, table, "inode"):
                         continue
@@ -889,7 +961,7 @@ class _PlacementAnchorScanner:
                     payload_rows = self._catalog_payload_rows(
                         conn,
                         table,
-                        paths,
+                        verified_map[table] if verified_map is not None else paths,
                         has_status=has_status,
                         identity_column=identity_column,
                         table_scoped_identity=table_scoped_identity,
@@ -1608,6 +1680,9 @@ def _classify_qb_unverified_mirror(
     return "inspect_qb_unverified_mirror", "high", reasons, []
 
 
+# Catalog anchor lookups resolve each payload path's filesystem (issue #16);
+# cache per mount for the duration of one report (see fs_utils, A5).
+@filesystem_uuid_cache()
 def build_client_drift_report(
     *,
     qb_cache_file: Path = DEFAULT_QB_CACHE_FILE,

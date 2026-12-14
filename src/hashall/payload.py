@@ -549,9 +549,21 @@ def count_active_files_for_path(conn: sqlite3.Connection, device_id: int, root_p
         return 0
 
     mount_point, preferred_mount = _get_mount_info(conn, device_id)
+    count = _count_active_files_in_table(conn, table_name, mount_point, preferred_mount, root_path)
+    return 0 if count is None else count
+
+
+def _count_active_files_in_table(
+    conn: sqlite3.Connection,
+    table_name: str,
+    mount_point: Optional[Path],
+    preferred_mount: Optional[Path],
+    root_path: str,
+) -> Optional[int]:
+    """Count active rows under root_path; None when root_path is outside the mounts."""
     rel_root, _ = _resolve_rel_root(root_path, mount_point, preferred_mount)
     if rel_root is None:
-        return 0
+        return None
     rel_root_str = str(rel_root)
 
     if rel_root_str == ".":
@@ -605,25 +617,87 @@ def _is_mount_alias_ambiguous(conn: sqlite3.Connection, device_id: Optional[int]
         return False
 
     mount_point, preferred_mount = _get_mount_info(conn, device_id)
-    if not mount_point or not preferred_mount or mount_point == preferred_mount:
-        return False
-
-    root = Path(root_path)
-    remap_pairs = (
-        (mount_point, preferred_mount),
-        (preferred_mount, mount_point),
+    return any(
+        count_active_files_for_path(conn, device_id, alias_root) > 0
+        for alias_root in _mount_alias_roots(mount_point, preferred_mount, root_path)
     )
-    for source_base, target_base in remap_pairs:
+
+
+def _mount_alias_roots(
+    mount_point: Optional[Path], preferred_mount: Optional[Path], root_path: str
+) -> List[str]:
+    """Return root_path re-expressed under the filesystem's other mount target."""
+    if not mount_point or not preferred_mount or mount_point == preferred_mount:
+        return []
+    root = Path(root_path)
+    out: List[str] = []
+    for source_base, target_base in ((mount_point, preferred_mount), (preferred_mount, mount_point)):
         try:
             rel = root.relative_to(source_base)
         except ValueError:
             continue
         alias_root = str(target_base / rel)
-        if alias_root == root_path:
-            continue
-        if count_active_files_for_path(conn, device_id, alias_root) > 0:
-            return True
-    return False
+        if alias_root != root_path:
+            out.append(alias_root)
+    return out
+
+
+def _devices_registered(conn: sqlite3.Connection) -> bool:
+    """True when the catalog has a devices registry with at least one row."""
+    try:
+        return conn.execute("SELECT 1 FROM devices LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def _verified_orphan_file_count(
+    conn: sqlite3.Connection,
+    *,
+    fs_uuid: Optional[str],
+    device_id: Optional[int],
+    root_path: str,
+) -> Tuple[int, bool]:
+    """Return (active file count, alias_ambiguous) from the payload's verified table.
+
+    Resolved by the payload's durable fs_uuid when recorded, else its stored
+    devices-row id; never by a live st_dev. Raises FilesystemIdentityError
+    when identity cannot be verified, the root (or its nearest existing
+    ancestor) is live on another filesystem, or the root lies outside that
+    filesystem's mounts, so the caller keeps the payload (issue #16).
+    """
+    if fs_uuid:
+        verified = resolve_verified_files_table(conn.cursor(), fs_uuid=fs_uuid)
+    else:
+        verified = resolve_verified_files_table(conn.cursor(), device_id=int(device_id))
+    # The registry row only proves which table to read. The root itself may
+    # sit on a nested mount of another filesystem, which a lexical prefix
+    # check cannot see, so verify the live filesystem of the root (or, when
+    # it is gone, of its nearest existing ancestor) before counting.
+    from hashall import fs_utils
+
+    probe = Path(root_path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    live_uuid = fs_utils.get_filesystem_uuid(str(probe))
+    if live_uuid != verified.fs_uuid:
+        raise FilesystemIdentityError(
+            f"{root_path} is on live filesystem {live_uuid} (checked at {probe}), "
+            f"not the payload's {verified.fs_uuid}."
+        )
+    mount_point = Path(verified.mount_point) if verified.mount_point else None
+    preferred_mount = Path(verified.base) if verified.base else None
+    count = _count_active_files_in_table(
+        conn, verified.files_table, mount_point, preferred_mount, root_path
+    )
+    if count is None:
+        raise FilesystemIdentityError(
+            f"{root_path} is not under {verified.fs_uuid}'s registered mount {verified.base}."
+        )
+    ambiguous = any(
+        (_count_active_files_in_table(conn, verified.files_table, mount_point, preferred_mount, alias) or 0) > 0
+        for alias in _mount_alias_roots(mount_point, preferred_mount, root_path)
+    )
+    return int(count), ambiguous
 
 
 def prune_orphan_payloads(
@@ -689,9 +763,10 @@ def prune_orphan_payloads(
             )
             """
 
+    fs_uuid_select = "p.fs_uuid" if _table_has_column(conn, "payloads", "fs_uuid") else "NULL"
     candidates = conn.execute(
         f"""
-        SELECT p.payload_id, p.device_id, p.root_path
+        SELECT p.payload_id, p.device_id, p.root_path, {fs_uuid_select}
         FROM payloads p
         LEFT JOIN (
             SELECT payload_id, COUNT(*) AS ref_count
@@ -721,19 +796,43 @@ def prune_orphan_payloads(
     new_candidates = 0
     kept_with_files = 0
     kept_alias_ambiguous = 0
+    kept_identity_unverified = 0
+    identity_unverified_samples: List[str] = []
     tracked_candidates = 0
+    # With a devices registry, "no active files" is only trusted from the
+    # payload's verified files table: a stale device_id can name another
+    # filesystem's table (or none), which reads as empty and would delete a
+    # live payload (issue #16). Payloads with no recorded identity, and
+    # legacy catalogs without registered devices, keep the old lookup.
+    registered = _devices_registered(conn)
 
     for row in candidates:
         payload_id = int(row[0])
         device_id = row[1]
         root_path = row[2]
-        active_count = count_active_files_for_path(conn, device_id, root_path)
+        payload_fs_uuid = str(row[3] or "").strip() or None
+        if registered and (payload_fs_uuid or device_id is not None):
+            try:
+                active_count, alias_ambiguous = _verified_orphan_file_count(
+                    conn, fs_uuid=payload_fs_uuid, device_id=device_id, root_path=root_path
+                )
+            except FilesystemIdentityError as exc:
+                kept_identity_unverified += 1
+                if len(identity_unverified_samples) < sample_limit:
+                    identity_unverified_samples.append(f"{root_path}: {exc}")
+                conn.execute("DELETE FROM payload_orphan_gc WHERE payload_id = ?", (payload_id,))
+                continue
+        else:
+            active_count = count_active_files_for_path(conn, device_id, root_path)
+            alias_ambiguous = None
         if active_count > 0:
             kept_with_files += 1
             conn.execute("DELETE FROM payload_orphan_gc WHERE payload_id = ?", (payload_id,))
             continue
 
-        if _is_mount_alias_ambiguous(conn, device_id, root_path):
+        if alias_ambiguous is None:
+            alias_ambiguous = _is_mount_alias_ambiguous(conn, device_id, root_path)
+        if alias_ambiguous:
             kept_alias_ambiguous += 1
             conn.execute("DELETE FROM payload_orphan_gc WHERE payload_id = ?", (payload_id,))
             continue
@@ -839,6 +938,8 @@ def prune_orphan_payloads(
         "pruned": len(pruned_ids),
         "kept_with_files": kept_with_files,
         "kept_alias_ambiguous": kept_alias_ambiguous,
+        "kept_identity_unverified": kept_identity_unverified,
+        "identity_unverified_samples": identity_unverified_samples,
         "samples": pruned_samples,
         "candidate_samples": candidate_samples,
         "block_reason": block_reason,
